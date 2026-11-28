@@ -16,9 +16,14 @@ let package = Package(
             path: "Sources/CX264",
             linkerSettings: [.unsafeFlags(["-L\(root)/ThirdParty/x264/lib"]), .linkedLibrary("x264")]
         ),
+        .target(
+            name: "CX265",
+            path: "Sources/CX265",
+            linkerSettings: [.unsafeFlags(["-L\(root)/ThirdParty/x265/lib"]), .linkedLibrary("x265"), .linkedLibrary("c++")]
+        ),
         .executableTarget(
             name: "FallingNotes",
-            dependencies: ["CX264"],
+            dependencies: ["CX264", "CX265"],
             path: "Sources/FallingNotes"
         ),
     ]

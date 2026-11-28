@@ -4,6 +4,7 @@ import Accelerate
 import AVFoundation
 import CryptoKit
 import CX264
+import CX265
 import CoreVideo
 import Foundation
 import VideoToolbox
@@ -13,12 +14,14 @@ import VideoToolbox
 enum EncoderLane: String {
     case hardware, software
     case x264          // libx264 (GPL), linked into the app: much faster than Apple's software encoder
+    case x265          // libx265 (GPL), linked into the app: HEVC on the CPU cores
 }
 
 struct HybridConfig {
     var hardwareLanes = 1
     var softwareLanes = 1
     var x264Lanes = 0
+    var x265Lanes = 0
     var segmentSeconds = 8.0
     var verbose = false
     var useCache = true         // reuse already-encoded segments whose content hasn't changed
@@ -172,7 +175,13 @@ enum SegmentedExporter {
         c.hardwareLanes = 1
         c.softwareLanes = 0
         c.x264Lanes = 0
-        guard codec == .h264 else { return c }
+        c.x265Lanes = 0
+        if codec == .hevc {
+            // HEVC offers two choices: x265 on the CPU (best quality) or the hardware encoder (faster, cooler).
+            // Mixing them would make the quality vary from one 8-second piece to the next.
+            if mode != .efficient { c.hardwareLanes = 0; c.x265Lanes = 1 }
+            return c
+        }
         switch mode {
         case .fastest: c.x264Lanes = 1
         case .compatible: c.hardwareLanes = 0; c.x264Lanes = 2
@@ -183,6 +192,7 @@ enum SegmentedExporter {
 
     /// A name for the encoder mix, used for the cache and for remembering how fast each mix is on this Mac.
     static func mode(for config: HybridConfig) -> String {
+        if config.x265Lanes > 0 { return "x265" }
         if config.x264Lanes > 0 { return config.hardwareLanes > 0 ? "fastest" : "compatible" }
         if config.hardwareLanes > 0 && config.softwareLanes > 0 { return "hybrid-apple" }
         return config.hardwareLanes > 0 ? "efficient" : "software"
@@ -234,6 +244,7 @@ enum SegmentedExporter {
         var lanes: [EncoderLane] = Array(repeating: .hardware, count: config.hardwareLanes)
         lanes += Array(repeating: .software, count: config.softwareLanes)
         lanes += Array(repeating: .x264, count: config.x264Lanes)
+        lanes += Array(repeating: .x265, count: config.x265Lanes)
         for (n, lane) in lanes.enumerated() {
             group.enter()
             let thread = Thread {
@@ -248,9 +259,9 @@ enum SegmentedExporter {
                             laneStats.recordCached(seg.count)
                             continue
                         }
-                        if lane == .x264 {
-                            try encodeSegmentX264(index: index, start: seg.start, count: seg.count, factory: factory,
-                                                  options: options, directory: work, isCancelled: { queue.cancelled })
+                        if lane == .x264 || lane == .x265 {
+                            try encodeSegmentCPU(lane: lane, index: index, start: seg.start, count: seg.count, factory: factory,
+                                                 options: options, directory: work, isCancelled: { queue.cancelled })
                         } else {
                             try encodeSegment(index: index, start: seg.start, count: seg.count, lane: lane, factory: factory,
                                               options: options, directory: work, isCancelled: { queue.cancelled })
@@ -377,37 +388,98 @@ enum SegmentedExporter {
         }
     }
 
-    // MARK: libx264 lane
+    // MARK: Software (CPU) encoder lanes: libx264 and libx265
 
-    /// Encodes a segment with libx264 in this process, then stores the compressed frames in an MP4 through
+    /// x265 settings (HEVC on the CPU). Part of the segment cache key, so changing them re-encodes.
+    /// Measured on the test song: constant quality (CRF 18) with dark-area bias (aq-mode 3) matches the quality of
+    /// a much higher average bitrate at half the size, and beats the hardware HEVC encoder at a similar size.
+    /// The faster/slower presets changed little for this kind of image.
+    static let x265Preset = ProcessInfo.processInfo.environment["FN_X265_PRESET"] ?? "medium"
+    static let x265CRF = Float(ProcessInfo.processInfo.environment["FN_X265_CRF"] ?? "") ?? 18
+    static let x265Extra = ProcessInfo.processInfo.environment["FN_X265_EXTRA"] ?? "aq-mode=3"
+
+    /// Encodes a segment with libx264 or libx265 in this process, then stores the compressed frames in an MP4 through
     /// AVAssetWriter (no re-encoding), so the file looks like the other lanes' output.
-    private static func encodeSegmentX264(index: Int, start: Int, count: Int, factory: FrameFactory,
-                                          options: ExportOptions, directory: URL, isCancelled: @escaping @Sendable () -> Bool) throws {
+    private static func encodeSegmentCPU(lane: EncoderLane, index: Int, start: Int, count: Int, factory: FrameFactory,
+                                         options: ExportOptions, directory: URL, isCancelled: @escaping @Sendable () -> Bool) throws {
         let fps = factory.fps
         let url = directory.appendingPathComponent("seg_\(index).mp4")
-        guard let encoder = cx264_open(Int32(factory.width), Int32(factory.height), Int32(fps),
-                                       Int32(options.videoBitrate / 1000), Int32(fps * 2), 3, "veryfast") else {
-            throw ExportError.writer("could not start the x264 encoder")
-        }
-        defer { cx264_close(encoder) }
+        let name = lane == .x265 ? "x265" : "x264"
+        let peak = options.videoBitrate * 3 / 1000       // kbit/s: caps busy passages so the file can't balloon
+        let format: CMFormatDescription
+        /// Encodes one frame (or flushes with nil planes): status, bytes, length, key, pts.
+        let encodeFrame: (UnsafePointer<UInt8>?, Int32, UnsafePointer<UInt8>?, Int32, Int64) -> (Int32, UnsafePointer<UInt8>?, Int32, Bool, Int64)
+        let delayed: () -> Int32
+        let closeEncoder: () -> Void
 
-        // The stream's SPS/PPS become the MP4 sample description.
-        var sps: UnsafePointer<UInt8>?, pps: UnsafePointer<UInt8>?
-        var spsLength: Int32 = 0, ppsLength: Int32 = 0
-        guard cx264_headers(encoder, &sps, &spsLength, &pps, &ppsLength) == 0, let sps, let pps else {
-            throw ExportError.writer("x264 gave no stream headers")
-        }
-        var format: CMFormatDescription?
-        let pointers: [UnsafePointer<UInt8>] = [sps, pps]
-        let sizes = [Int(spsLength), Int(ppsLength)]
-        let made = pointers.withUnsafeBufferPointer { p in
-            sizes.withUnsafeBufferPointer { sz in
-                CMVideoFormatDescriptionCreateFromH264ParameterSets(allocator: nil, parameterSetCount: 2,
-                                                                    parameterSetPointers: p.baseAddress!, parameterSetSizes: sz.baseAddress!,
-                                                                    nalUnitHeaderLength: 4, formatDescriptionOut: &format)
+        if lane == .x265 {
+            guard let encoder = cx265_open(Int32(factory.width), Int32(factory.height), Int32(fps),
+                                           Int32(options.videoBitrate / 1000), x265CRF, Int32(fps * 2), 0, x265Preset,
+                                           x265Extra + ",vbv-maxrate=\(peak),vbv-bufsize=\(peak * 2)") else {
+                throw ExportError.writer("could not start the x265 encoder")
             }
+            var vps: UnsafePointer<UInt8>?, sps: UnsafePointer<UInt8>?, pps: UnsafePointer<UInt8>?
+            var vpsLength: Int32 = 0, spsLength: Int32 = 0, ppsLength: Int32 = 0
+            guard cx265_headers(encoder, &vps, &vpsLength, &sps, &spsLength, &pps, &ppsLength) == 0, let vps, let sps, let pps else {
+                cx265_close(encoder)
+                throw ExportError.writer("x265 gave no stream headers")
+            }
+            var made: CMFormatDescription?
+            let pointers: [UnsafePointer<UInt8>] = [vps, sps, pps]
+            let sizes = [Int(vpsLength), Int(spsLength), Int(ppsLength)]
+            let status = pointers.withUnsafeBufferPointer { p in
+                sizes.withUnsafeBufferPointer { sz in
+                    CMVideoFormatDescriptionCreateFromHEVCParameterSets(allocator: nil, parameterSetCount: 3,
+                                                                        parameterSetPointers: p.baseAddress!, parameterSetSizes: sz.baseAddress!,
+                                                                        nalUnitHeaderLength: 4, extensions: nil, formatDescriptionOut: &made)
+                }
+            }
+            guard status == noErr, let made else { cx265_close(encoder); throw ExportError.writer("could not describe the x265 stream") }
+            format = made
+            encodeFrame = { y, ys, uv, uvs, pts in
+                var out: UnsafePointer<UInt8>?
+                var length: Int32 = 0, key: Int32 = 0
+                var outPTS: Int64 = 0
+                let r = cx265_encode(encoder, y, ys, uv, uvs, pts, &out, &length, &key, &outPTS)
+                return (r, out, length, key != 0, outPTS)
+            }
+            delayed = { cx265_delayed(encoder) }
+            closeEncoder = { cx265_close(encoder) }
+        } else {
+            guard let encoder = cx264_open(Int32(factory.width), Int32(factory.height), Int32(fps),
+                                           Int32(options.videoBitrate / 1000), Int32(fps * 2), 3, "veryfast") else {
+                throw ExportError.writer("could not start the x264 encoder")
+            }
+            // The stream's SPS/PPS become the MP4 sample description.
+            var sps: UnsafePointer<UInt8>?, pps: UnsafePointer<UInt8>?
+            var spsLength: Int32 = 0, ppsLength: Int32 = 0
+            guard cx264_headers(encoder, &sps, &spsLength, &pps, &ppsLength) == 0, let sps, let pps else {
+                cx264_close(encoder)
+                throw ExportError.writer("x264 gave no stream headers")
+            }
+            var made: CMFormatDescription?
+            let pointers: [UnsafePointer<UInt8>] = [sps, pps]
+            let sizes = [Int(spsLength), Int(ppsLength)]
+            let status = pointers.withUnsafeBufferPointer { p in
+                sizes.withUnsafeBufferPointer { sz in
+                    CMVideoFormatDescriptionCreateFromH264ParameterSets(allocator: nil, parameterSetCount: 2,
+                                                                        parameterSetPointers: p.baseAddress!, parameterSetSizes: sz.baseAddress!,
+                                                                        nalUnitHeaderLength: 4, formatDescriptionOut: &made)
+                }
+            }
+            guard status == noErr, let made else { cx264_close(encoder); throw ExportError.writer("could not describe the x264 stream") }
+            format = made
+            encodeFrame = { y, ys, uv, uvs, pts in
+                var out: UnsafePointer<UInt8>?
+                var length: Int32 = 0, key: Int32 = 0
+                var outPTS: Int64 = 0
+                let r = cx264_encode(encoder, y, ys, uv, uvs, pts, &out, &length, &key, &outPTS)
+                return (r, out, length, key != 0, outPTS)
+            }
+            delayed = { cx264_delayed(encoder) }
+            closeEncoder = { cx264_close(encoder) }
         }
-        guard made == noErr, let format else { throw ExportError.writer("could not describe the x264 stream") }
+        defer { closeEncoder() }
 
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: format)   // passthrough
@@ -460,28 +532,25 @@ enum SegmentedExporter {
         }
 
         do {
-            var out: UnsafePointer<UInt8>?
-            var length: Int32 = 0, key: Int32 = 0
-            var outPTS: Int64 = 0
             for i in 0..<count {
                 if isCancelled() { throw CancellationError() }
                 guard let pb = frames.take(start + i) else { throw ExportError.writer(frames.failureMessage ?? "frame missing") }
                 CVPixelBufferLockBaseAddress(pb, .readOnly)
-                let status = cx264_encode(encoder,
-                                          CVPixelBufferGetBaseAddressOfPlane(pb, 0)?.assumingMemoryBound(to: UInt8.self),
-                                          Int32(CVPixelBufferGetBytesPerRowOfPlane(pb, 0)),
-                                          CVPixelBufferGetBaseAddressOfPlane(pb, 1)?.assumingMemoryBound(to: UInt8.self),
-                                          Int32(CVPixelBufferGetBytesPerRowOfPlane(pb, 1)),
-                                          Int64(i), &out, &length, &key, &outPTS)
-                CVPixelBufferUnlockBaseAddress(pb, .readOnly)     // x264 copies the picture before encode returns
+                let result = encodeFrame(CVPixelBufferGetBaseAddressOfPlane(pb, 0)?.assumingMemoryBound(to: UInt8.self),
+                                         Int32(CVPixelBufferGetBytesPerRowOfPlane(pb, 0)),
+                                         CVPixelBufferGetBaseAddressOfPlane(pb, 1)?.assumingMemoryBound(to: UInt8.self),
+                                         Int32(CVPixelBufferGetBytesPerRowOfPlane(pb, 1)),
+                                         Int64(i))
+                CVPixelBufferUnlockBaseAddress(pb, .readOnly)     // the encoder copies the picture before encode returns
                 slots.signal()
-                if status < 0 { throw ExportError.writer("x264 failed on segment \(index)") }
-                if status == 1, let out { try write(out, length: Int(length), pts: outPTS, key: key != 0) }
+                if result.0 < 0 { throw ExportError.writer("\(name) failed on segment \(index)") }
+                if result.0 == 1, let out = result.1 { try write(out, length: Int(result.2), pts: result.4, key: result.3) }
             }
-            while cx264_delayed(encoder) > 0 {             // flush the frames x264 was still holding
-                let status = cx264_encode(encoder, nil, 0, nil, 0, 0, &out, &length, &key, &outPTS)
-                if status < 0 { throw ExportError.writer("x264 failed while finishing segment \(index)") }
-                if status == 1, let out { try write(out, length: Int(length), pts: outPTS, key: key != 0) }
+            while delayed() > 0 {                          // flush the frames the encoder was still holding
+                let result = encodeFrame(nil, 0, nil, 0, 0)
+                if result.0 < 0 { throw ExportError.writer("\(name) failed while finishing segment \(index)") }
+                if result.0 == 0 { break }
+                if let out = result.1 { try write(out, length: Int(result.2), pts: result.4, key: result.3) }
             }
         } catch {
             stop()
@@ -627,6 +696,7 @@ enum SegmentCache {
         put(mode)
         let (w, hgt) = options.resolution.size
         put(w); put(hgt); put(options.fps); put(options.codec.rawValue); put(options.videoBitrate)
+        put("x265:\(SegmentedExporter.x265Preset):\(SegmentedExporter.x265CRF):\(SegmentedExporter.x265Extra)")
         put(start); put(count)
         put(style.fallSeconds); put(style.background); put(style.fullKeyboard ? 1 : 0); put(style.glow ? 1 : 0)
         put(Double(style.faintOpacity)); put(style.mode.rawValue); put(style.keyFade)

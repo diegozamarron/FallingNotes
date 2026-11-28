@@ -419,6 +419,7 @@ final class AppModel: ObservableObject {
         switch mode {                       // typical M-series figures until this Mac has measured its own
         case "fastest": return 1300
         case "compatible": return 1400
+        case "x265": return 260           // best-quality HEVC on the CPU
         default: return 450
         }
     }

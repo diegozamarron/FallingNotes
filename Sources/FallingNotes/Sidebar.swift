@@ -662,6 +662,16 @@ struct ExportCard: View {
                         .labelsHidden().fixedSize()
                     }
                     .help("Fastest uses the hardware encoder and the CPU together. Single stream uses only the CPU encoder, so the file has one consistent stream (best compatibility). Efficient uses only the hardware encoder: slower, but cooler and quieter.")
+                } else {
+                    SettingRow("Encoding") {
+                        Picker("", selection: Binding(get: { model.encodingMode == .efficient ? EncodingMode.efficient : EncodingMode.compatible },
+                                                      set: { model.encodingMode = $0 })) {
+                            Text("Best quality (CPU, x265)").tag(EncodingMode.compatible)
+                            Text("Faster (hardware)").tag(EncodingMode.efficient)
+                        }
+                        .labelsHidden().fixedSize()
+                    }
+                    .help("x265 runs on the CPU and gives the best quality for the file size, but takes longer. The hardware encoder is faster and keeps the CPU cool, at somewhat lower quality.")
                 }
 
                 if let song = model.song, model.exportProgress == nil {
