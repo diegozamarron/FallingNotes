@@ -654,25 +654,13 @@ struct ExportCard: View {
                 SettingRow("Include audio") {
                     Toggle("", isOn: $model.includeAudio).labelsHidden().toggleStyle(.switch).controlSize(.small)
                 }
-                if model.codec == .h264 {
-                    SettingRow("Encoding") {
-                        Picker("", selection: $model.encodingMode) {
-                            ForEach(EncodingMode.allCases) { Text($0.label).tag($0) }
-                        }
-                        .labelsHidden().fixedSize()
+                SettingRow("Encoding") {
+                    Picker("", selection: $model.encodingMode) {
+                        ForEach(EncodingMode.allCases) { Text($0.label(for: model.codec)).tag($0) }
                     }
-                    .help("Fastest uses the hardware encoder and the CPU together. Single stream uses only the CPU encoder, so the file has one consistent stream (best compatibility). Efficient uses only the hardware encoder: slower, but cooler and quieter.")
-                } else {
-                    SettingRow("Encoding") {
-                        Picker("", selection: Binding(get: { model.encodingMode == .efficient ? EncodingMode.efficient : EncodingMode.compatible },
-                                                      set: { model.encodingMode = $0 })) {
-                            Text("Best quality (CPU, x265)").tag(EncodingMode.compatible)
-                            Text("Faster (hardware)").tag(EncodingMode.efficient)
-                        }
-                        .labelsHidden().fixedSize()
-                    }
-                    .help("x265 runs on the CPU and gives the best quality for the file size, but takes longer. The hardware encoder is faster and keeps the CPU cool, at somewhat lower quality.")
+                    .labelsHidden().fixedSize()
                 }
+                .help("Best quality encodes on the CPU (x264 for H.264, x265 for HEVC): the smallest files for the quality, and the grain that prevents banding stays intact. Hardware uses the Mac's video encoder: it keeps the CPU cool and quiet, files are larger, and it is faster for HEVC but slower for H.264.")
 
                 if let song = model.song, model.exportProgress == nil {
                     let o = model.exportOptions

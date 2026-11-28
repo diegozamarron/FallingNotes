@@ -17,9 +17,9 @@ final class MetalRenderer: @unchecked Sendable {
         return MetalRenderer()
     }()
 
-    /// How strong the dither noise is, in 8-bit levels (1 = triangular noise up to one level). Enough to break up
-    /// the steps of slow gradients; more costs the video encoder bits (bigger files, slower encoding).
-    static let ditherAmount: Float = Float(ProcessInfo.processInfo.environment["FN_DITHER"] ?? "") ?? 1.0
+    /// Strength of the dither noise, in 8-bit levels (triangular noise up to one level). Measured: weaker grain is
+    /// smoothed away by the video encoders and the banding comes back; stronger costs bits for no visible gain.
+    private static let ditherLevels: Float = 1
 
     private let device: MTLDevice
     private let queue: MTLCommandQueue
@@ -103,8 +103,8 @@ final class MetalRenderer: @unchecked Sendable {
         let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
         guard let (ref, tex) = planeTexture(pb, plane: 0, format: .bgra8Unorm, width: w, height: h, write: true) else { return false }
         _ = ref
-        return finish(scene, style: style, width: w, height: h, dither: MetalRenderer.ditherAmount) { cb, res in
-            self.convertToBGRA(res.main, into: tex, dither: MetalRenderer.ditherAmount, commandBuffer: cb)
+        return finish(scene, style: style, width: w, height: h) { cb, res in
+            self.convertToBGRA(res.main, into: tex, dither: MetalRenderer.ditherLevels, commandBuffer: cb)
         }
     }
 
@@ -115,9 +115,9 @@ final class MetalRenderer: @unchecked Sendable {
               let (cRef, cTex) = planeTexture(pb, plane: 1, format: .rg8Unorm, width: w / 2, height: h / 2, write: true)
         else { return false }
         _ = (yRef, cRef)
-        return finish(scene, style: style, width: w, height: h, dither: 1) { cb, res in
+        return finish(scene, style: style, width: w, height: h) { cb, res in
             guard let enc = cb.makeComputeCommandEncoder() else { return }
-            var dither: Float = MetalRenderer.ditherAmount
+            var dither: Float = MetalRenderer.ditherLevels
             enc.setComputePipelineState(self.nv12PSO)
             enc.setTexture(res.main, index: 0)
             enc.setTexture(yTex, index: 1)
@@ -136,7 +136,7 @@ final class MetalRenderer: @unchecked Sendable {
         d.usage = [.shaderWrite, .shaderRead]
         d.storageMode = .shared
         guard let out = device.makeTexture(descriptor: d) else { return nil }
-        guard finish(scene, style: style, width: w, height: h, dither: dither, { cb, res in
+        guard finish(scene, style: style, width: w, height: h, { cb, res in
             self.convertToBGRA(res.main, into: out, dither: dither, commandBuffer: cb)
         }) else { return nil }
         var bytes = [UInt8](repeating: 0, count: w * h * 4)
@@ -145,7 +145,7 @@ final class MetalRenderer: @unchecked Sendable {
     }
 
     /// Draws the scene into the working texture, lets `after` add the final conversion, and waits for the GPU.
-    private func finish(_ scene: FrameScene, style: Style, width: Int, height: Int, dither: Float,
+    private func finish(_ scene: FrameScene, style: Style, width: Int, height: Int,
                         _ after: (MTLCommandBuffer, Resources) -> Void) -> Bool {
         let res = acquire(width, height)
         defer { release(res) }

@@ -9,17 +9,17 @@ import CoreVideo
 import Foundation
 import VideoToolbox
 
-/// Which encoder a worker uses. The Mac has ONE hardware video encoder (about 230 fps at 1080p on an M4);
-/// the software encoder runs on the CPU cores alongside it, so using both makes the export faster than either.
+/// Which encoder a worker uses. The Mac has ONE hardware video encoder (the media engine, about 230 fps at 1080p
+/// on an M4); the x264 and x265 lanes run on the CPU cores. Measured with the dithered Cinematic frames, x264 beats
+/// the hardware encoder on both speed and quality per bit for H.264, and x265 beats it on quality per bit for HEVC.
 enum EncoderLane: String {
-    case hardware, software
-    case x264          // libx264 (GPL), linked into the app: much faster than Apple's software encoder
+    case hardware
+    case x264          // libx264 (GPL), linked into the app: H.264 on the CPU cores
     case x265          // libx265 (GPL), linked into the app: HEVC on the CPU cores
 }
 
 struct HybridConfig {
-    var hardwareLanes = 1
-    var softwareLanes = 1
+    var hardwareLanes = 0
     var x264Lanes = 0
     var x265Lanes = 0
     var segmentSeconds = 8.0
@@ -144,15 +144,14 @@ private final class SegmentQueue: @unchecked Sendable {
     func fail(_ e: Error) { lock.lock(); if error == nil { error = e }; lock.unlock() }
 }
 
-/// How to balance speed against heat and compatibility (H.264 only).
+/// Where the video is encoded.
 enum EncodingMode: String, CaseIterable, Identifiable {
-    case fastest, compatible, efficient
+    case cpu, hardware
     var id: String { rawValue }
-    var label: String {
+    func label(for codec: VideoCodec) -> String {
         switch self {
-        case .fastest: return "Fastest (hardware + CPU)"
-        case .compatible: return "Fast, single stream (CPU)"
-        case .efficient: return "Efficient (hardware only)"
+        case .cpu: return codec == .hevc ? "Best quality (CPU, x265)" : "Best quality (CPU, x264)"
+        case .hardware: return "Cooler and quieter (hardware)"
         }
     }
 }
@@ -166,36 +165,24 @@ struct ExportStats {
 }
 
 enum SegmentedExporter {
-    /// Which encoders to use. Only H.264 benefits from software encoding; HEVC always uses the hardware encoder.
-    ///  - fastest: the hardware encoder and libx264 together (two kinds of stream description in the file)
-    ///  - compatible: libx264 alone, which gives one consistent stream and is almost as fast
-    ///  - efficient: the hardware encoder alone (coolest and quietest, but about twice as slow)
+    /// CPU lanes for x264: enough to keep every performance core busy, two threads each.
+    static var x264Lanes: Int { max(2, ExportOptions.drawWorkers) }
+
+    /// Which encoders to use. The CPU encoders (x264 for H.264, x265 for HEVC) give the best quality for the size;
+    /// the hardware encoder is slower for H.264 and faster for HEVC, and keeps the CPU cool and quiet.
     static func plan(codec: VideoCodec, mode: EncodingMode) -> HybridConfig {
         var c = HybridConfig()
-        c.hardwareLanes = 1
-        c.softwareLanes = 0
-        c.x264Lanes = 0
-        c.x265Lanes = 0
-        if codec == .hevc {
-            // HEVC offers two choices: x265 on the CPU (best quality) or the hardware encoder (faster, cooler).
-            // Mixing them would make the quality vary from one 8-second piece to the next.
-            if mode != .efficient { c.hardwareLanes = 0; c.x265Lanes = 1 }
-            return c
-        }
-        switch mode {
-        case .fastest: c.x264Lanes = 1
-        case .compatible: c.hardwareLanes = 0; c.x264Lanes = 2
-        case .efficient: break
+        switch (mode, codec) {
+        case (.hardware, _): c.hardwareLanes = 1
+        case (.cpu, .h264): c.x264Lanes = x264Lanes
+        case (.cpu, .hevc): c.x265Lanes = 1
         }
         return c
     }
 
-    /// A name for the encoder mix, used for the cache and for remembering how fast each mix is on this Mac.
+    /// A name for the encoder, used for the cache and for remembering how fast it is on this Mac.
     static func mode(for config: HybridConfig) -> String {
-        if config.x265Lanes > 0 { return "x265" }
-        if config.x264Lanes > 0 { return config.hardwareLanes > 0 ? "fastest" : "compatible" }
-        if config.hardwareLanes > 0 && config.softwareLanes > 0 { return "hybrid-apple" }
-        return config.hardwareLanes > 0 ? "efficient" : "software"
+        config.x265Lanes > 0 ? "x265" : config.x264Lanes > 0 ? "x264" : "hardware"
     }
 
     /// Exports like `Exporter.export`, but splits the video into segments encoded at the same time by the hardware
@@ -242,7 +229,6 @@ enum SegmentedExporter {
         // Start the encoder lanes.
         let group = DispatchGroup()
         var lanes: [EncoderLane] = Array(repeating: .hardware, count: config.hardwareLanes)
-        lanes += Array(repeating: .software, count: config.softwareLanes)
         lanes += Array(repeating: .x264, count: config.x264Lanes)
         lanes += Array(repeating: .x265, count: config.x265Lanes)
         for (n, lane) in lanes.enumerated() {
@@ -263,7 +249,7 @@ enum SegmentedExporter {
                             try encodeSegmentCPU(lane: lane, index: index, start: seg.start, count: seg.count, factory: factory,
                                                  options: options, directory: work, isCancelled: { queue.cancelled })
                         } else {
-                            try encodeSegment(index: index, start: seg.start, count: seg.count, lane: lane, factory: factory,
+                            try encodeSegment(index: index, start: seg.start, count: seg.count, factory: factory,
                                               options: options, directory: work, isCancelled: { queue.cancelled })
                         }
                         let made = work.appendingPathComponent("seg_\(index).mp4")
@@ -302,14 +288,14 @@ enum SegmentedExporter {
 
     // MARK: One segment
 
-    private static func encodeSegment(index: Int, start: Int, count: Int, lane: EncoderLane, factory: FrameFactory,
+    private static func encodeSegment(index: Int, start: Int, count: Int, factory: FrameFactory,
                                       options: ExportOptions, directory: URL, isCancelled: @escaping @Sendable () -> Bool) throws {
         let fps = factory.fps
         let url = directory.appendingPathComponent("seg_\(index).mp4")
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
 
-        var spec: [String: Any] = [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: lane == .hardware]
-        if lane == .hardware { spec[kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String] = true }
+        let spec: [String: Any] = [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true,
+                                   kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true]
         var compression: [String: Any] = [
             AVVideoAverageBitRateKey: options.videoBitrate,
             AVVideoMaxKeyFrameIntervalKey: fps * 2,
@@ -317,9 +303,10 @@ enum SegmentedExporter {
             AVVideoAllowFrameReorderingKey: false,
         ]
         if options.codec == .h264 { compression[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel }
-        // The hardware encoder starts each segment with a starved first frame that smears faint detail (thin lines
-        // dim for a moment at every join). A quality floor keeps that frame sharp.
-        if lane == .hardware { compression[AVVideoQualityKey] = 0.8 }
+        // A quality target instead of the plain bitrate. Without one the hardware encoder starves each segment's
+        // first frame (thin lines dim for a moment at every join) and smooths away the dither grain, which brings
+        // the banding back. 0.95 keeps both; 1.0 breaks down after the first keyframe interval.
+        compression[AVVideoQualityKey] = 0.95
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: options.codec == .hevc ? AVVideoCodecType.hevc : AVVideoCodecType.h264,
             AVVideoWidthKey: factory.width, AVVideoHeightKey: factory.height,
@@ -390,14 +377,6 @@ enum SegmentedExporter {
 
     // MARK: Software (CPU) encoder lanes: libx264 and libx265
 
-    /// x265 settings (HEVC on the CPU). Part of the segment cache key, so changing them re-encodes.
-    /// Measured on the test song: constant quality (CRF 18) with dark-area bias (aq-mode 3) matches the quality of
-    /// a much higher average bitrate at half the size, and beats the hardware HEVC encoder at a similar size.
-    /// The faster/slower presets changed little for this kind of image.
-    static let x265Preset = ProcessInfo.processInfo.environment["FN_X265_PRESET"] ?? "medium"
-    static let x265CRF = Float(ProcessInfo.processInfo.environment["FN_X265_CRF"] ?? "") ?? 18
-    static let x265Extra = ProcessInfo.processInfo.environment["FN_X265_EXTRA"] ?? "aq-mode=3"
-
     /// Encodes a segment with libx264 or libx265 in this process, then stores the compressed frames in an MP4 through
     /// AVAssetWriter (no re-encoding), so the file looks like the other lanes' output.
     private static func encodeSegmentCPU(lane: EncoderLane, index: Int, start: Int, count: Int, factory: FrameFactory,
@@ -405,7 +384,6 @@ enum SegmentedExporter {
         let fps = factory.fps
         let url = directory.appendingPathComponent("seg_\(index).mp4")
         let name = lane == .x265 ? "x265" : "x264"
-        let peak = options.videoBitrate * 3 / 1000       // kbit/s: caps busy passages so the file can't balloon
         let format: CMFormatDescription
         /// Encodes one frame (or flushes with nil planes): status, bytes, length, key, pts.
         let encodeFrame: (UnsafePointer<UInt8>?, Int32, UnsafePointer<UInt8>?, Int32, Int64) -> (Int32, UnsafePointer<UInt8>?, Int32, Bool, Int64)
@@ -413,9 +391,8 @@ enum SegmentedExporter {
         let closeEncoder: () -> Void
 
         if lane == .x265 {
-            guard let encoder = cx265_open(Int32(factory.width), Int32(factory.height), Int32(fps),
-                                           Int32(options.videoBitrate / 1000), x265CRF, Int32(fps * 2), 0, x265Preset,
-                                           x265Extra + ",vbv-maxrate=\(peak),vbv-bufsize=\(peak * 2)") else {
+            let peak = options.videoBitrate * 3 / 1000       // kbit/s: caps busy passages so the file can't balloon
+            guard let encoder = cx265_open(Int32(factory.width), Int32(factory.height), Int32(fps), Int32(peak), Int32(fps * 2)) else {
                 throw ExportError.writer("could not start the x265 encoder")
             }
             var vps: UnsafePointer<UInt8>?, sps: UnsafePointer<UInt8>?, pps: UnsafePointer<UInt8>?
@@ -447,7 +424,7 @@ enum SegmentedExporter {
             closeEncoder = { cx265_close(encoder) }
         } else {
             guard let encoder = cx264_open(Int32(factory.width), Int32(factory.height), Int32(fps),
-                                           Int32(options.videoBitrate / 1000), Int32(fps * 2), 3, "veryfast") else {
+                                           Int32(options.videoBitrate / 1000), Int32(fps * 2), 2, "veryfast") else {
                 throw ExportError.writer("could not start the x264 encoder")
             }
             // The stream's SPS/PPS become the MP4 sample description.
@@ -673,7 +650,7 @@ private final class SegmentURLs: @unchecked Sendable {
 /// Encoded segments kept on disk (in ~/Library/Caches) so exporting again with unchanged visuals is nearly instant.
 enum SegmentCache {
     /// Bump when the drawing code changes in a way that alters frames, so old segments are not reused.
-    static let renderRevision = 6
+    static let renderRevision = 7
     static let maxBytes: Int64 = 2 * 1024 * 1024 * 1024
 
     static var directory: URL {
@@ -696,11 +673,11 @@ enum SegmentCache {
         put(mode)
         let (w, hgt) = options.resolution.size
         put(w); put(hgt); put(options.fps); put(options.codec.rawValue); put(options.videoBitrate)
-        put("x265:\(SegmentedExporter.x265Preset):\(SegmentedExporter.x265CRF):\(SegmentedExporter.x265Extra)")
+        put("x264-veryfast-abr x265-medium-crf18-aq3 hw-q0.95")        // the encoder settings
         put(start); put(count)
         put(style.fallSeconds); put(style.background); put(style.fullKeyboard ? 1 : 0); put(style.glow ? 1 : 0)
         put(Double(style.faintOpacity)); put(style.mode.rawValue); put(style.keyFade)
-        put(MetalRenderer.shared != nil ? "gpu\(MetalRenderer.ditherAmount)" : "cpu")   // the two renderers differ by a fraction of a colour level
+        put(MetalRenderer.shared != nil ? "gpu" : "cpu")   // the two renderers differ by a fraction of a colour level
         put(style.legendCorner.rawValue)
         for e in style.legend { put(e.title); put(e.color); put(e.faint ? 1 : 0) }
         let layout = KeyLayout(song: song, fullKeyboard: style.fullKeyboard, width: CGFloat(w))

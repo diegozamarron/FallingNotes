@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Diego Zamarron
 import AppKit
+import Combine
 import SwiftUI
 import UniformTypeIdentifiers
+import UserNotifications
 
 /// 75 -> "1:15", 3725 -> "1:02:05"
 func formatClock(_ seconds: Double) -> String {
@@ -90,8 +92,8 @@ final class AppModel: ObservableObject {
     @Published var fps = 30
     @Published var codec: VideoCodec = .h264
     @Published var includeAudio = true
-    /// How H.264 is encoded: hardware + CPU together (fastest), CPU alone (fast, one stream), or hardware alone.
-    @Published var encodingMode: EncodingMode = .fastest
+    /// Where the video is encoded: on the CPU (best quality) or with the hardware encoder.
+    @Published var encodingMode: EncodingMode = .cpu
     @Published var cacheBytes: Int64 = 0
     @Published var exportProgress: Double?
     @Published var exportStart: Date?          // when the export began (includes preparing the audio)
@@ -119,6 +121,17 @@ final class AppModel: ObservableObject {
     }
 
     private var player: AudioPlayer?
+    private var exportActivity: NSObjectProtocol?      // keeps the Mac awake while exporting
+    private var completedInRun = 0                     // videos finished since the queue last started
+    private var settingsSaver: AnyCancellable?
+
+    init() {
+        loadSettings()
+        // Remember the look and export choices between launches (saved a moment after the last change).
+        settingsSaver = objectWillChange
+            .debounce(for: .seconds(1), scheduler: RunLoop.main)
+            .sink { [weak self] _ in self?.saveSettings() }
+    }
     private var ticker: Timer?
     private var exportTask: Task<Void, Never>?
 
@@ -339,6 +352,46 @@ final class AppModel: ObservableObject {
         if isPlaying { player?.position = scrubTime }
     }
 
+    // MARK: Remembered settings
+
+    private struct SavedSettings: Codable {
+        var visualMode: String, resolution: String, codec: String, encodingMode: String
+        var fps: Int
+        var keyFade: Double, fallSeconds: Double, faintOpacity: Double
+        var fullKeyboard: Bool, glow: Bool, includeAudio: Bool, showKey: Bool
+        var keyCorner: String
+        var background: [Double]
+    }
+
+    private static let settingsKey = "savedSettings.v1"
+
+    private func saveSettings() {
+        let c = NSColor(background).usingColorSpace(.sRGB) ?? NSColor.black
+        let saved = SavedSettings(visualMode: visualMode.rawValue, resolution: resolution.rawValue, codec: codec.rawValue,
+                                  encodingMode: encodingMode.rawValue, fps: fps, keyFade: keyFade, fallSeconds: fallSeconds,
+                                  faintOpacity: faintOpacity, fullKeyboard: fullKeyboard, glow: glow,
+                                  includeAudio: includeAudio, showKey: showKey, keyCorner: keyCorner.rawValue,
+                                  background: [Double(c.redComponent), Double(c.greenComponent), Double(c.blueComponent)])
+        guard let data = try? JSONEncoder().encode(saved), data != UserDefaults.standard.data(forKey: Self.settingsKey) else { return }
+        UserDefaults.standard.set(data, forKey: Self.settingsKey)
+    }
+
+    private func loadSettings() {
+        guard let data = UserDefaults.standard.data(forKey: Self.settingsKey),
+              let s = try? JSONDecoder().decode(SavedSettings.self, from: data) else { return }
+        visualMode = VisualMode(rawValue: s.visualMode) ?? visualMode
+        resolution = Resolution(rawValue: s.resolution) ?? resolution
+        codec = VideoCodec(rawValue: s.codec) ?? codec
+        encodingMode = EncodingMode(rawValue: s.encodingMode) ?? encodingMode
+        keyCorner = LegendCorner(rawValue: s.keyCorner) ?? keyCorner
+        fps = s.fps == 60 ? 60 : 30
+        keyFade = min(max(s.keyFade, 0), 1.5)
+        fallSeconds = min(max(s.fallSeconds, 0.5), 10)
+        faintOpacity = min(max(s.faintOpacity, 0), 1)
+        fullKeyboard = s.fullKeyboard; glow = s.glow; includeAudio = s.includeAudio; showKey = s.showKey
+        if s.background.count == 3 { background = Color(.sRGB, red: s.background[0], green: s.background[1], blue: s.background[2]) }
+    }
+
     // MARK: Export
 
     /// Asks where to save (unless `destination` is given, which the test hook uses), then renders the video now,
@@ -372,6 +425,15 @@ final class AppModel: ObservableObject {
         guard exportProgress == nil, !exportQueue.isEmpty else { return }
         let job = exportQueue.removeFirst()
         currentJob = job
+        if exportActivity == nil {
+            // Without this the Mac could go to sleep (and the export stall) during a long render.
+            exportActivity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled],
+                                                                   reason: "Rendering a video")
+            completedInRun = 0
+            if Bundle.main.bundleURL.pathExtension == "app" {
+                UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+            }
+        }
         let (song, style, audio, options, config, url) = (job.song, job.style, job.audio, job.options, job.config, job.url)
         let model = self
         exportProgress = 0
@@ -417,10 +479,9 @@ final class AppModel: ObservableObject {
         let saved = d.double(forKey: "throughput.\(mode)")
         if saved > 50 { return saved }
         switch mode {                       // typical M-series figures until this Mac has measured its own
-        case "fastest": return 1300
-        case "compatible": return 1400
-        case "x265": return 260           // best-quality HEVC on the CPU
-        default: return 450
+        case "x264": return 1100
+        case "x265": return 260
+        default: return 430               // the hardware encoder
         }
     }
 
@@ -452,6 +513,7 @@ final class AppModel: ObservableObject {
         guard exportProgress != nil else { return }   // a late update after the export ended
         if exportVideoStart == nil && p > 0 { exportVideoStart = Date() }
         exportProgress = p
+        NSApp.dockTile.badgeLabel = "\(Int(p * 100))%"          // progress shows on the Dock icon
     }
 
     private func exportFinished(url: URL) {
@@ -459,7 +521,20 @@ final class AppModel: ObservableObject {
         let bytes = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
         lastExportSummary = "Done in \(formatClock(seconds)) · \(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file))"
         lastExport = url
+        completedInRun += 1
+        if exportQueue.isEmpty { announceDone(lastName: url.lastPathComponent, summary: lastExportSummary ?? "") }
         exportEnded()
+    }
+
+    /// Tells you the render is finished when you're in another app: a notification and a bouncing Dock icon.
+    private func announceDone(lastName: String, summary: String) {
+        guard !NSApp.isActive, Bundle.main.bundleURL.pathExtension == "app" else { return }
+        NSApp.requestUserAttention(.informationalRequest)
+        let content = UNMutableNotificationContent()
+        content.title = completedInRun > 1 ? "\(completedInRun) videos finished" : "Video finished"
+        content.body = completedInRun > 1 ? "Last: \(lastName)" : "\(lastName) · \(summary)"
+        content.sound = .default
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
     }
 
     private func exportEnded() {
@@ -469,6 +544,10 @@ final class AppModel: ObservableObject {
         exportVideoStart = nil
         currentJob = nil
         runNextJob()   // the next queued export, if any
+        if exportProgress == nil {                       // nothing left to render
+            if let activity = exportActivity { ProcessInfo.processInfo.endActivity(activity); exportActivity = nil }
+            NSApp.dockTile.badgeLabel = nil
+        }
     }
 
     func cancelExport() { exportTask?.cancel() }

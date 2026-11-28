@@ -178,6 +178,7 @@ if let i = CommandLine.arguments.firstIndex(of: "--bench"), CommandLine.argument
 }
 
 // Headless mode for testing: FallingNotes --export in.mid out.mp4 [--fps 30] [--res 720|1080|2160|vertical] [--hevc] [--silent]
+//   [--look simple|polished|cinematic] [--mode cpu|hardware] [--no-cache] [--bitrate-scale 1.0] ...
 let args = CommandLine.arguments
 if let i = args.firstIndex(of: "--export"), args.count > i + 2 {
     let input = URL(fileURLWithPath: args[i + 1])
@@ -248,25 +249,13 @@ if let i = args.firstIndex(of: "--export"), args.count > i + 2 {
                 print(String(format: "\rprogress %.0f%%", p * 100), terminator: "")
                 fflush(stdout)
             }
-            if args.contains("--hybrid") {
-                // --hybrid [--hw N] [--sw M] [--segment SECONDS]: segments encoded by hardware and software at once
-                var config = HybridConfig()
-                config.verbose = true
-                if let i = args.firstIndex(of: "--hw"), args.count > i + 1, let n = Int(args[i + 1]) { config.hardwareLanes = n }
-                if let i = args.firstIndex(of: "--sw"), args.count > i + 1, let n = Int(args[i + 1]) { config.softwareLanes = n }
-                if let i = args.firstIndex(of: "--x264"), args.count > i + 1, let n = Int(args[i + 1]) { config.x264Lanes = n }
-                if let i = args.firstIndex(of: "--mode"), args.count > i + 1, let m = EncodingMode(rawValue: args[i + 1]) {
-                    let verbose = config.verbose
-                    config = SegmentedExporter.plan(codec: options.codec, mode: m)   // --mode fastest|compatible|efficient
-                    config.verbose = verbose
-                }
-                if args.contains("--no-cache") { config.useCache = false }
-                if let i = args.firstIndex(of: "--segment"), args.count > i + 1, let n = Double(args[i + 1]) { config.segmentSeconds = n }
-                try await SegmentedExporter.export(song: song, style: style, audio: audio, options: options,
-                                                   config: config, to: output, progress: tick)
-            } else {
-                try await Exporter.export(song: song, style: style, audio: audio, options: options, to: output, progress: tick)
-            }
+            // The same export the app does. --mode cpu|hardware picks the encoder; --no-cache re-encodes everything.
+            var config = SegmentedExporter.plan(codec: options.codec,
+                                                mode: args.firstIndex(of: "--mode").flatMap { args.count > $0 + 1 ? EncodingMode(rawValue: args[$0 + 1]) : nil } ?? .cpu)
+            config.verbose = true
+            if args.contains("--no-cache") { config.useCache = false }
+            try await SegmentedExporter.export(song: song, style: style, audio: audio, options: options,
+                                               config: config, to: output, progress: tick)
             print("\nWrote \(output.path)")
             exit(0)
         } catch {

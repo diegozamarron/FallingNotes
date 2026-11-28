@@ -7,12 +7,11 @@
 
 typedef struct cx265_encoder cx265_encoder;
 
-/// Opens an 8-bit 4:2:0 HEVC (Main profile) encoder fed with NV12 frames. Output is length-prefixed (MP4/hvcC
-/// style), with the parameter sets kept out of the stream (get them from cx265_headers). `threads` of 0 lets x265
-/// use every core. `crf` > 0 selects constant-quality rate control instead of the average bitrate. Returns NULL on failure.
-/// `extra` is an optional "name=value,name=value" list of further x265 parameters (may be NULL).
-cx265_encoder *cx265_open(int width, int height, int fps, int bitrate_kbps, float crf, int keyint, int threads, const char *preset,
-                          const char *extra);
+/// Opens an 8-bit 4:2:0 HEVC (Main profile) encoder fed with NV12 frames, tuned for this app's images: constant
+/// quality (CRF 18, capped at `maxrate_kbps`), dark-area bias for the smooth dark gradients, closed GOPs of `keyint`
+/// frames and no B-frames (so segments join cleanly). Output is length-prefixed (MP4/hvcC style), with the
+/// parameter sets kept out of the stream (get them from cx265_headers). Returns NULL on failure.
+cx265_encoder *cx265_open(int width, int height, int fps, int maxrate_kbps, int keyint);
 
 /// The raw VPS, SPS and PPS (no start code or length); the pointers stay valid until cx265_close.
 int cx265_headers(cx265_encoder *e, const uint8_t **vps, int *vps_len, const uint8_t **sps, int *sps_len,

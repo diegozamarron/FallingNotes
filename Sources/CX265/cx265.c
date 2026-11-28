@@ -3,7 +3,6 @@
 // A small C wrapper around libx265 (GPL-2.0-or-later). See CX265.h.
 #include "CX265.h"
 #include "x265.h"
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -24,13 +23,14 @@ static int start_code_len(const uint8_t *p, int n) {
     return 0;
 }
 
-cx265_encoder *cx265_open(int width, int height, int fps, int bitrate_kbps, float crf, int keyint, int threads, const char *preset,
-                          const char *extra) {
+cx265_encoder *cx265_open(int width, int height, int fps, int maxrate_kbps, int keyint) {
     cx265_encoder *e = calloc(1, sizeof *e);
     if (!e) return NULL;
     e->width = width; e->height = height;
     e->param = x265_param_alloc();
-    if (!e->param || x265_param_default_preset(e->param, preset, NULL) < 0) { cx265_close(e); return NULL; }
+    // Measured on this app's frames: the medium preset keeps the dither grain that stops banding; faster presets
+    // smooth it away and slower ones cost much more time for almost nothing.
+    if (!e->param || x265_param_default_preset(e->param, "medium", NULL) < 0) { cx265_close(e); return NULL; }
     x265_param *p = e->param;
     p->sourceWidth = width;
     p->sourceHeight = height;
@@ -47,25 +47,15 @@ cx265_encoder *cx265_open(int width, int height, int fps, int bitrate_kbps, floa
     p->bEnableAccessUnitDelimiters = 0;
     p->bEmitInfoSEI = 0;
     p->logLevel = X265_LOG_NONE;
-    if (crf > 0) { p->rc.rateControlMode = X265_RC_CRF; p->rc.rfConstant = crf; }
-    else { p->rc.rateControlMode = X265_RC_ABR; p->rc.bitrate = bitrate_kbps; }
-    x265_param_parse(p, "colorprim", "bt709");     // video range, BT.709 (HD) colour
+    p->rc.rateControlMode = X265_RC_CRF;
+    p->rc.rfConstant = 18;
+    p->rc.vbvMaxBitrate = maxrate_kbps;       // caps busy passages so the file can't balloon
+    p->rc.vbvBufferSize = maxrate_kbps * 2;
+    x265_param_parse(p, "aq-mode", "3");       // spend more bits on dark areas, where banding shows
+    x265_param_parse(p, "colorprim", "bt709"); // video range, BT.709 (HD) colour
     x265_param_parse(p, "transfer", "bt709");
     x265_param_parse(p, "colormatrix", "bt709");
     x265_param_parse(p, "range", "limited");
-    if (threads > 0) {
-        char buf[16];
-        snprintf(buf, sizeof buf, "%d", threads);
-        x265_param_parse(p, "pools", buf);
-    }
-    if (extra && *extra) {                 // "name=value,name=value"
-        char *copy = strdup(extra), *save = NULL;
-        for (char *tok = strtok_r(copy, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
-            char *eq = strchr(tok, '=');
-            if (eq) { *eq = 0; x265_param_parse(p, tok, eq + 1); } else x265_param_parse(p, tok, NULL);
-        }
-        free(copy);
-    }
     if (x265_param_apply_profile(p, "main") < 0) { cx265_close(e); return NULL; }
     e->h = x265_encoder_open(p);
     if (!e->h) { cx265_close(e); return NULL; }
