@@ -46,6 +46,7 @@ final class FrameFactory: @unchecked Sendable {
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
             kCVPixelBufferWidthKey as String: width, kCVPixelBufferHeightKey as String: height,
             kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            kCVPixelBufferMetalCompatibilityKey as String: true,
         ] as CFDictionary, &newPool)
         pool = newPool!
         queue.maxConcurrentOperationCount = workers
@@ -63,13 +64,21 @@ final class FrameFactory: @unchecked Sendable {
         var pbOpt: CVPixelBuffer?
         CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pbOpt)
         guard let pb = pbOpt else { return nil }
+        let time = Double(frame) / Double(fps)
+        if let gpu = MetalRenderer.shared {
+            // The GPU draws the frame and converts it to NV12 itself.
+            let scene = buildScene(size: CGSize(width: width, height: height), videoTime: time, song: song, style: style)
+            if gpu.renderNV12(scene, style: style, into: pb) {
+                tag(pb)
+                return pb
+            }
+        }
         let memory = scratch.take()
         if let ctx = CGContext(data: memory, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
                                space: colorSpace, bitmapInfo: bitmapInfo) {
             ctx.translateBy(x: 0, y: CGFloat(height))
             ctx.scaleBy(x: 1, y: -1)
-            drawFrame(ctx, size: CGSize(width: width, height: height), videoTime: Double(frame) / Double(fps),
-                      song: song, style: style)
+            drawFrame(ctx, size: CGSize(width: width, height: height), videoTime: time, song: song, style: style)
         }
         CVPixelBufferLockBaseAddress(pb, [])
         var src = vImage_Buffer(data: memory, height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: width * 4)
@@ -82,10 +91,14 @@ final class FrameFactory: @unchecked Sendable {
         vImageConvert_ARGB8888To420Yp8_CbCr8(&src, &yPlane, &cbcr, &conv, &permute, vImage_Flags(kvImageNoFlags))
         CVPixelBufferUnlockBaseAddress(pb, [])
         scratch.give(memory)
+        tag(pb)
+        return pb
+    }
+
+    private func tag(_ pb: CVPixelBuffer) {
         CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
         CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
         CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
-        return pb
     }
 }
 
@@ -591,7 +604,7 @@ private final class SegmentURLs: @unchecked Sendable {
 /// Encoded segments kept on disk (in ~/Library/Caches) so exporting again with unchanged visuals is nearly instant.
 enum SegmentCache {
     /// Bump when the drawing code changes in a way that alters frames, so old segments are not reused.
-    static let renderRevision = 4
+    static let renderRevision = 5
     static let maxBytes: Int64 = 2 * 1024 * 1024 * 1024
 
     static var directory: URL {
@@ -617,6 +630,7 @@ enum SegmentCache {
         put(start); put(count)
         put(style.fallSeconds); put(style.background); put(style.fullKeyboard ? 1 : 0); put(style.glow ? 1 : 0)
         put(Double(style.faintOpacity)); put(style.mode.rawValue); put(style.keyFade)
+        put(MetalRenderer.shared != nil ? "gpu" : "cpu")   // the two renderers differ by a fraction of a colour level
         put(style.legendCorner.rawValue)
         for e in style.legend { put(e.title); put(e.color); put(e.faint ? 1 : 0) }
         let layout = KeyLayout(song: song, fullKeyboard: style.fullKeyboard, width: CGFloat(w))

@@ -590,7 +590,7 @@ func replay(_ scene: FrameScene, in ctx: CGContext, style: Style) {
 }
 
 /// The key: a rounded panel with a colour swatch and a title for each instrument. `ctx` has a top-left origin.
-private func drawLegend(_ ctx: CGContext, size: CGSize, scale: CGFloat, style: Style) {
+func drawLegend(_ ctx: CGContext, size: CGSize, scale: CGFloat, style: Style) {
     let fontSize = 22 * scale
     let font = CTFontCreateWithName("Helvetica Neue Medium" as CFString, fontSize, nil)
     let rowH = fontSize * 1.55

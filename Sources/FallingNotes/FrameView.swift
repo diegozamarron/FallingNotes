@@ -63,6 +63,7 @@ final class FrameView: NSView {
             CVPixelBufferCreate(nil, w, h, kCVPixelFormatType_32BGRA, [
                 kCVPixelBufferIOSurfacePropertiesKey as String: [:],
                 kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+                kCVPixelBufferMetalCompatibilityKey as String: true,
             ] as CFDictionary, &pb)
             return pb
         }
@@ -80,6 +81,13 @@ final class FrameView: NSView {
         let pb = buffers[nextBuffer]
         nextBuffer ^= 1
 
+        let time = provider?() ?? 0
+        var drawnByGPU = false
+        if let gpu = MetalRenderer.shared {
+            let scene = buildScene(size: CGSize(width: w, height: h), videoTime: time, song: song, style: style)
+            drawnByGPU = gpu.renderBGRA(scene, style: style, into: pb)
+        }
+        if !drawnByGPU {
         CVPixelBufferLockBaseAddress(pb, [])
         if let ctx = CGContext(data: CVPixelBufferGetBaseAddress(pb), width: w, height: h,
                                bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(pb),
@@ -88,9 +96,10 @@ final class FrameView: NSView {
                                    | CGBitmapInfo.byteOrder32Little.rawValue) {
             ctx.translateBy(x: 0, y: CGFloat(h))
             ctx.scaleBy(x: 1, y: -1)
-            drawFrame(ctx, size: CGSize(width: w, height: h), videoTime: provider?() ?? 0, song: song, style: style)
+            drawFrame(ctx, size: CGSize(width: w, height: h), videoTime: time, song: song, style: style)
         }
         CVPixelBufferUnlockBaseAddress(pb, [])
+        }
 
         if let surface = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() {
             CATransaction.begin()
