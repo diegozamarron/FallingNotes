@@ -25,7 +25,18 @@ version 3 or later** (see `LICENSE`), which is compatible with x264's "version 2
   attached to that release on GitHub (`x264-b35605a-source.tar.gz`).
 - How it is built: `Tools/build_x264.sh` (a static, 8-bit Apple Silicon library with no changes to x264's source).
 
+## x265 — GPL-2.0-or-later
+
+Falling Notes also links the **x265** HEVC encoder (https://www.videolan.org/developers/x265.html), licensed under the
+GNU General Public License, version 2 or (at your option) any later version. Copyright (C) 2013-2026 MulticoreWare, Inc.
+It is linked under the same terms as x264, so the app as a whole stays under the GPL version 3 or later.
+
+- Version used: x265 4.2, commit `e444744c03978c1fb4e037168967020cf2648427`.
+- Source: https://bitbucket.org/multicoreware/x265_git at that commit. The exact source archive used for each release is
+  attached to that release on GitHub (`x265-4.2-source.tar.gz`).
+- How it is built: `Tools/build_x265.sh` (a static, 8-bit Apple Silicon library with no changes to x265's source).
+
 ## Apple system frameworks
 
-AVFoundation, VideoToolbox, CoreMIDI/AudioToolbox, Accelerate and SwiftUI are provided by macOS and are not distributed
+AVFoundation, VideoToolbox, Metal, CoreMIDI/AudioToolbox, Accelerate and SwiftUI are provided by macOS and are not distributed
 with this app.

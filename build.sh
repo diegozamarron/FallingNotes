@@ -4,7 +4,8 @@
 # Builds FallingNotes and wraps it into FallingNotes.app (ad-hoc signed).
 set -euo pipefail
 cd "$(dirname "$0")"
-Tools/build_x264.sh                    # the encoder library (skipped if already built)
+Tools/build_x264.sh                    # the encoder libraries (each skipped if already built)
+Tools/build_x265.sh
 VERSION="$(cat VERSION)"
 # Falling Notes is built for Apple Silicon only.
 swift build -c release --arch arm64

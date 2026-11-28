@@ -5,13 +5,16 @@ adjust how each instrument looks and sounds, and export an `.mp4` or `.mov`.
 
 ## Features
 
-- **Fast export** — the video is cut into 8-second pieces that are encoded in parallel and joined without re-encoding. H.264 can use the Mac's hardware encoder *and* the x264 software encoder at once (**Fastest**, about 2.8× faster than the hardware encoder alone), x264 alone (**single stream**: almost as fast, and one consistent stream for maximum player compatibility), or the hardware encoder alone (**Efficient**: cooler and quieter). Pieces are cached, so re-exporting after changing only the audio, or only some instruments, reuses what didn't change.
+- **Fast export** — frames are drawn on the GPU (Metal) and the video is cut into 8-second pieces that are encoded in parallel and joined without re-encoding. A 3:48 song takes about 13 seconds at 1080p with H.264 and about 50 seconds at 4K. Pieces are cached, so re-exporting after changing only the audio, or only some instruments, reuses what didn't change.
+- **Encoding** — **Best quality** encodes on the CPU with x264 (H.264) or x265 (HEVC), tuned for this kind of image: the dither grain that prevents banding in the dark gradients survives, and x265 files come out about four times smaller than x264's at the same look. **Cooler and quieter** uses the Mac's hardware encoder instead (faster for HEVC, slower for H.264, larger files).
+- **Export queue** — add more exports while one is running (each keeps the settings it was queued with); they run one after another. The Mac stays awake while rendering, progress shows on the Dock icon, and you get a notification when the queue is done.
+- **Remembers your settings** — video style, key fade, background, size, frame rate, codec and encoding choice come back the next time you open the app.
 - **Preview and export** — notes fall onto an 88-key piano; export at 720p, 1080p, 4K or vertical 1080×1920, 30 or 60 fps, H.264 or HEVC, with audio. Shows an estimated size before exporting and the time remaining while it renders.
 - **Real instruments** — each instrument is read from the MIDI file and played with the macOS General MIDI sounds, or any SoundFont (`.sf2`) / DLS file you choose. If a file only labels its tracks by name ("Violas (section)"), the name decides the instrument (see `InstrumentRules.swift`).
 - **Per-instrument control** — colour, volume (0–150%, type an exact value), mute the sound, and show / fade into the background / hide the notes. These are independent, so you can hear an instrument without seeing it, or the other way round.
 - **Select and group** — tick several instruments to change them together, or group them (by hand or **Auto-group** by family). A group's volume keeps the balance between its members.
 - **Your own audio, a key and titles** — use a recording of the song (for example exported from MuseScore from the same MIDI) instead of the built-in sounds, show a key listing each instrument's colour, and give each instrument a title.
-- **Video styles** — **Simple** (flat and very readable), **Polished** (shaded notes, glossy keys, gradient background, fade at the top) and **Cinematic** (treats the keyboard as the light source: notes emerge from the dark, sounding keys glow and fade out on release, with sparks on calm passages and a soft vignette, for presentations and videos). Applies to the preview and the export.
+- **Video styles** — **Simple** (flat and very readable), **Polished** (shaded notes, glossy keys, gradient background, fade at the top) and **Cinematic** (treats the keyboard as the light source: notes emerge from the dark, sounding keys glow and fade out on release, with embers on note starts, slowly shifting coloured light and a soft vignette, for presentations and videos). Frames are drawn in 16-bit and dithered down so the dark gradients don't band. Applies to the preview and the export.
 - **Colour palette** — Synthesia-style green and blue, with a coral orange as the third colour.
 
 ## Install
@@ -28,7 +31,7 @@ or run `xattr -dr com.apple.quarantine /Applications/FallingNotes.app` once.
 Requires an Apple Silicon Mac, macOS 14+, and Xcode (or the Swift toolchain).
 
 ```sh
-./build.sh          # builds libx264 the first time (about 30 s), then FallingNotes.app (ad-hoc signed)
+./build.sh          # builds libx264 and libx265 the first time (a few minutes; needs cmake: brew install cmake), then FallingNotes.app (ad-hoc signed)
 open FallingNotes.app
 ```
 
@@ -47,22 +50,28 @@ For scripted exports without the window:
 FallingNotes.app/Contents/MacOS/FallingNotes --export in.mid out.mp4 \
     [--res 720|1080|2160|vertical] [--fps 30|60] [--hevc] [--silent] \
     [--key [--title 0=Name,1=Name]] [--audio file.wav [--audio-offset 0.1]] [--mute 0,2] [--hide 1] [--faint 3] [--volume 0=0.5,1=1.2] [--soundfont file.sf2] \
-    [--hybrid [--mode fastest|compatible|efficient] [--segment 8] [--no-cache]]
+    [--look simple|polished|cinematic] [--mode cpu|hardware] [--no-cache]
 ```
 
 The numbers are instrument positions in the list the command prints.
+
+After changing anything in the renderer, check that the GPU and CPU renderers still agree:
+`FallingNotes.app/Contents/MacOS/FallingNotes --check-renderers song.mid` (exits with status 1 if they have drifted).
+Setting `FN_RENDERER=cg` makes the app draw with CoreGraphics on the CPU instead of Metal.
 
 ## Layout
 
 | File | What it does |
 | --- | --- |
 | `MIDIParser.swift`, `InstrumentRules.swift` | Reads notes and instruments; picks instruments from track names |
-| `Renderer.swift` | Draws one frame (shared by the preview and the export) |
+| `Renderer.swift` | Describes one frame as a list of drawing operations (the whole look is defined here) and draws it with CoreGraphics (the reference renderer and the fallback) |
+| `MetalRenderer.swift` | Draws the same list on the GPU, dithers to 8 bits and converts to the encoders' format; used by the preview and the export |
+| `RendererCheck.swift` | The `--check-renderers` self-test |
 | `FrameView.swift` | Fast preview surface |
 | `AudioEngine.swift` | One sampler per instrument; live and offline playback |
 | `Exporter.swift` | Single-encoder video + audio export with `AVAssetWriter` (the fallback) |
-| `Sources/CX264/` | Small C wrapper around libx264 (built by `Tools/build_x264.sh`) |
-| `SegmentedExporter.swift` | Fast export: hardware + software encoders in parallel, segment cache, lossless join |
+| `Sources/CX264/`, `Sources/CX265/` | Small C wrappers around libx264 and libx265 (built by `Tools/build_x264.sh`, `Tools/build_x265.sh`) |
+| `SegmentedExporter.swift` | Fast export: parallel encoder lanes, segment cache, lossless join |
 | `AppModel.swift`, `Groups.swift` | App state, selection and groups |
 | `Views.swift`, `Sidebar.swift` | The interface |
 
@@ -71,5 +80,5 @@ The numbers are instrument positions in the list the command prints.
 Copyright (C) 2026 Diego Zamarron ([zamarron.com](https://zamarron.com)).
 
 Falling Notes is free software under the **GNU General Public License, version 3 or later** (see [LICENSE](LICENSE)).
-It includes the [x264](https://www.videolan.org/developers/x264.html) encoder (GPL-2.0-or-later); see
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The exact x264 source used for each release is attached to that release.
+It includes the [x264](https://www.videolan.org/developers/x264.html) and [x265](https://www.videolan.org/developers/x265.html) encoders (GPL-2.0-or-later); see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The exact x264 and x265 source used for each release is attached to that release.

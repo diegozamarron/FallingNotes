@@ -3,8 +3,7 @@
 # Copyright (C) 2026 Diego Zamarron
 # Builds a static libx265 (8-bit, Apple Silicon) into ThirdParty/x265/{include,lib}.
 # x265 is GPL-2.0-or-later, the same terms as x264 (see LICENSE).
-# Needs: git, clang (Xcode) and cmake (brew install cmake, or: python3 -m venv v && v/bin/pip install cmake, then
-# put v/bin on PATH).
+# Needs: git, clang (Xcode) and cmake (brew install cmake).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -19,6 +18,7 @@ if [ -f "$OUT/lib/libx265.a" ] && [ -f "$OUT/include/x265.h" ] && [ -z "${FORCE:
   exit 0
 fi
 
+command -v cmake >/dev/null || { echo "cmake is needed to build x265 (once): brew install cmake" >&2; exit 1; }
 mkdir -p ThirdParty
 if [ ! -d "$SRC/.git" ]; then
   git clone --quiet https://bitbucket.org/multicoreware/x265_git.git "$SRC"
