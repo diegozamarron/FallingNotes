@@ -6,7 +6,7 @@ adjust how each instrument looks and sounds, and export an `.mp4` or `.mov`.
 ## Features
 
 - **Fast export** — frames are drawn on the GPU (Metal) and the video is cut into 8-second pieces that are encoded in parallel and joined without re-encoding. A 3:48 song takes about 13 seconds at 1080p with H.264 and about 50 seconds at 4K. Pieces are cached, so re-exporting after changing only the audio, or only some instruments, reuses what didn't change.
-- **Encoding** — **Best quality** encodes on the CPU with x264 (H.264) or x265 (HEVC), tuned for this kind of image: the dither grain that prevents banding in the dark gradients survives, and x265 files come out about four times smaller than x264's at the same look. **Cooler and quieter** uses the Mac's hardware encoder instead (faster for HEVC, slower for H.264, larger files).
+- **Encoding** — **Best quality** encodes on the CPU with x264 (H.264) or x265 (HEVC), tuned for this kind of image: the dither grain that prevents banding in the dark gradients survives, and x265 files come out several times smaller than x264's. **Cooler and quieter** uses the Mac's hardware encoder instead (faster for HEVC, slower for H.264, larger files).
 - **Export queue** — add more exports while one is running (each keeps the settings it was queued with); they run one after another. The Mac stays awake while rendering, progress shows on the Dock icon, and you get a notification when the queue is done.
 - **Remembers your settings** — video style, key fade, background, size, frame rate, codec and encoding choice come back the next time you open the app.
 - **Preview and export** — notes fall onto an 88-key piano; export at 720p, 1080p, 4K or vertical 1080×1920, 30 or 60 fps, H.264 or HEVC, with audio. Shows an estimated size before exporting and the time remaining while it renders.
@@ -42,7 +42,7 @@ then `gh release create v<version> dist/FallingNotes-<version>.dmg`.
 
 ## Use
 
-Open a `.mid` file with ⌘O or drag it onto the window. Space plays and pauses.
+Open a `.mid` file with ⌘O or drag it onto the window. Space plays and pauses; ⌘E exports (or adds to the queue while one is running).
 
 For scripted exports without the window:
 

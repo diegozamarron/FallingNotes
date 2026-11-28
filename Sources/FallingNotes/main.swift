@@ -81,6 +81,9 @@ struct FallingNotesApp: App {
             CommandGroup(replacing: .newItem) {
                 Button("Open MIDI File…") { model.openPanel() }
                     .keyboardShortcut("o")
+                Button(model.exportProgress == nil ? "Export Video…" : "Add to Export Queue…") { model.startExport() }
+                    .keyboardShortcut("e")
+                    .disabled(model.song == nil)
             }
         }
     }
