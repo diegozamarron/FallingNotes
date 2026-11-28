@@ -200,15 +200,17 @@ enum SegmentedExporter {
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: work) }
 
-        // Audio first (fast), encoded to AAC so it can be joined without re-encoding too.
-        var audioURL: URL?
-        if options.includeAudio {
+        // The audio is rendered at the same time as the video (the encoders don't need it) and encoded to AAC, so it
+        // can be joined without re-encoding too.
+        let audioTask: Task<(url: URL, seconds: Double), Error>? = options.includeAudio ? Task.detached(priority: .userInitiated) {
+            let begun = CFAbsoluteTimeGetCurrent()
             let caf = work.appendingPathComponent("audio.caf")
             try AudioPlayer.renderAudio(song: song, settings: audio, to: caf, duration: total)
-            audioURL = try await encodeAudio(caf, to: work.appendingPathComponent("audio.m4a"))
+            let m4a = try await encodeAudio(caf, to: work.appendingPathComponent("audio.m4a"))
             try? FileManager.default.removeItem(at: caf)
-        }
-        let tAudio = CFAbsoluteTimeGetCurrent()
+            return (m4a, CFAbsoluteTimeGetCurrent() - begun)
+        } : nil
+        defer { audioTask?.cancel() }
 
         // Plan the segments.
         let segFrames = max(fps, Int(config.segmentSeconds * Double(fps)))
@@ -268,22 +270,23 @@ enum SegmentedExporter {
         } onCancel: { queue.cancel() }
         if queue.cancelled { throw CancellationError() }
         if let error = queue.error { throw error }
+        let audioResult = try await audioTask?.value
         let tEncode = CFAbsoluteTimeGetCurrent()
         let cachedNow = laneStats.cachedFrameCount
 
         // Join the segments (and the audio) without re-encoding.
-        try await assemble(segmentURLs: urls.all, starts: segments.map(\.start), fps: fps, audio: audioURL, to: url)
+        try await assemble(segmentURLs: urls.all, starts: segments.map(\.start), fps: fps, audio: audioResult?.url, to: url)
         if config.useCache { SegmentCache.prune() }
         let tDone = CFAbsoluteTimeGetCurrent()
         progress(1)
 
         if config.verbose {
-            print(String(format: "\n[export] %d frames, %d segments of ~%.0fs | audio %.1fs | encode %.1fs (%.0f fps) | join %.1fs | total %.1fs",
-                         frameCount, segments.count, config.segmentSeconds, tAudio - t0, tEncode - tAudio,
-                         Double(frameCount) / (tEncode - tAudio), tDone - tEncode, tDone - t0))
+            print(String(format: "\n[export] %d frames, %d segments of ~%.0fs | audio %.1fs (alongside) | encode %.1fs (%.0f fps) | join %.1fs | total %.1fs",
+                         frameCount, segments.count, config.segmentSeconds, audioResult?.seconds ?? 0, tEncode - t0,
+                         Double(frameCount) / (tEncode - t0), tDone - tEncode, tDone - t0))
             print(laneStats.summary)
         }
-        return ExportStats(encodedFrames: frameCount - cachedNow, cachedFrames: cachedNow, encodeSeconds: tEncode - tAudio, mode: mode)
+        return ExportStats(encodedFrames: frameCount - cachedNow, cachedFrames: cachedNow, encodeSeconds: tEncode - t0, mode: mode)
     }
 
     // MARK: One segment

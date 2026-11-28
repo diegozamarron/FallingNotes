@@ -24,8 +24,9 @@ final class FrameView: NSView {
     private var bufferSize = (w: 0, h: 0)
     private var nextBuffer = 0
     private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
-    /// Preview resolution cap; the layer scales it up. Keeps per-frame cost low on big/retina windows.
-    private let pixelBudget = 1_000_000.0
+    /// Preview resolution cap; the layer scales it up. CoreGraphics needs it low to keep per-frame cost down on
+    /// big/retina windows; the GPU can afford a sharp preview.
+    private let pixelBudget = MetalRenderer.shared == nil ? 1_000_000.0 : 6_000_000.0
 
     override init(frame: NSRect) {
         super.init(frame: frame)
