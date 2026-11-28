@@ -408,11 +408,17 @@ final class AppModel: ObservableObject {
 
     /// Megapixels per second this Mac has encoded at (remembered from earlier exports), or a typical M-series figure.
     func throughput(for mode: String) -> Double {
-        let saved = UserDefaults.standard.double(forKey: "throughput.\(mode)")
+        // Speeds learned before the GPU renderer (Metal) are far too low; forget them once.
+        let d = UserDefaults.standard
+        if d.integer(forKey: "throughput.generation") < 2 {
+            for key in d.dictionaryRepresentation().keys where key.hasPrefix("throughput.") { d.removeObject(forKey: key) }
+            d.set(2, forKey: "throughput.generation")
+        }
+        let saved = d.double(forKey: "throughput.\(mode)")
         if saved > 50 { return saved }
         switch mode {                       // typical M-series figures until this Mac has measured its own
-        case "fastest": return 1200
-        case "compatible": return 1100
+        case "fastest": return 1300
+        case "compatible": return 1400
         default: return 450
         }
     }
