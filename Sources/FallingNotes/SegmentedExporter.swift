@@ -33,6 +33,7 @@ final class FrameFactory: @unchecked Sendable {
     let song: Song
     let style: Style
     let width: Int, height: Int, fps: Int
+    let timeOffset: Double        // where frame 0 sits on the preview's timeline (non-zero when only a part is exported)
     let queue = OperationQueue()
     private let scratch: ScratchPool
     private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
@@ -41,8 +42,9 @@ final class FrameFactory: @unchecked Sendable {
     /// One pool of frame buffers shared by every segment, so buffers are recycled instead of piling up.
     private let pool: CVPixelBufferPool
 
-    init(song: Song, style: Style, width: Int, height: Int, fps: Int, workers: Int) {
+    init(song: Song, style: Style, width: Int, height: Int, fps: Int, timeOffset: Double, workers: Int) {
         self.song = song; self.style = style; self.width = width; self.height = height; self.fps = fps
+        self.timeOffset = timeOffset
         scratch = ScratchPool(bytes: width * height * 4)
         var newPool: CVPixelBufferPool?
         CVPixelBufferPoolCreate(nil, nil, [
@@ -67,7 +69,7 @@ final class FrameFactory: @unchecked Sendable {
         var pbOpt: CVPixelBuffer?
         CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pbOpt)
         guard let pb = pbOpt else { return nil }
-        let time = Double(frame) / Double(fps)
+        let time = timeOffset + Double(frame) / Double(fps)
         if let gpu = MetalRenderer.shared {
             // The GPU draws the frame and converts it to NV12 itself.
             let scene = buildScene(size: CGSize(width: width, height: height), videoTime: time, song: song, style: style)
@@ -192,7 +194,8 @@ enum SegmentedExporter {
                        to url: URL, progress: @escaping @Sendable (Double) -> Void) async throws -> ExportStats {
         let (width, height) = options.resolution.size
         let fps = options.fps
-        let total = song.totalDuration
+        let window = options.window(total: song.totalDuration)
+        let total = window.length
         let frameCount = options.frameCount(duration: total)
         let t0 = CFAbsoluteTimeGetCurrent()
 
@@ -205,7 +208,7 @@ enum SegmentedExporter {
         let audioTask: Task<(url: URL, seconds: Double), Error>? = options.includeAudio ? Task.detached(priority: .userInitiated) {
             let begun = CFAbsoluteTimeGetCurrent()
             let caf = work.appendingPathComponent("audio.caf")
-            try AudioPlayer.renderAudio(song: song, settings: audio, to: caf, duration: total)
+            try AudioPlayer.renderAudio(song: song, settings: audio, to: caf, from: window.start, duration: total)
             let m4a = try await encodeAudio(caf, to: work.appendingPathComponent("audio.m4a"))
             try? FileManager.default.removeItem(at: caf)
             return (m4a, CFAbsoluteTimeGetCurrent() - begun)
@@ -220,11 +223,11 @@ enum SegmentedExporter {
         // Each segment is identified by everything that affects how it looks, so unchanged ones can be reused.
         let mode = mode(for: config)
         let keys = segments.map {
-            SegmentCache.key(song: song, style: style, options: options, mode: mode, start: $0.start, count: $0.count)
+            SegmentCache.key(song: song, style: style, options: options, mode: mode, timeOffset: window.start, start: $0.start, count: $0.count)
         }
         let urls = SegmentURLs(count: segments.count)
         let factory = FrameFactory(song: song, style: style, width: width, height: height, fps: fps,
-                                   workers: ExportOptions.drawWorkers)
+                                   timeOffset: window.start, workers: ExportOptions.drawWorkers)
         let done = ProgressCounter(total: frameCount, report: progress)
         let laneStats = LaneStats()
 
@@ -548,7 +551,7 @@ enum SegmentedExporter {
 
     // MARK: Audio and joining
 
-    private static func encodeAudio(_ caf: URL, to m4a: URL) async throws -> URL {
+    static func encodeAudio(_ caf: URL, to m4a: URL) async throws -> URL {
         try? FileManager.default.removeItem(at: m4a)
         let writer = try AVAssetWriter(outputURL: m4a, fileType: .m4a)
         let input = AVAssetWriterInput(mediaType: .audio, outputSettings: [
@@ -653,7 +656,7 @@ private final class SegmentURLs: @unchecked Sendable {
 /// Encoded segments kept on disk (in ~/Library/Caches) so exporting again with unchanged visuals is nearly instant.
 enum SegmentCache {
     /// Bump when the drawing code changes in a way that alters frames, so old segments are not reused.
-    static let renderRevision = 7
+    static let renderRevision = 9
     static let maxBytes: Int64 = 2 * 1024 * 1024 * 1024
 
     static var directory: URL {
@@ -664,7 +667,7 @@ enum SegmentCache {
     }
 
     /// Identifies a segment by everything that changes how its frames look. Audio is deliberately not included.
-    static func key(song: Song, style: Style, options: ExportOptions, mode: String, start: Int, count: Int) -> String {
+    static func key(song: Song, style: Style, options: ExportOptions, mode: String, timeOffset: Double, start: Int, count: Int) -> String {
         var h = SHA256()
         func put(_ x: Double) { var v = x.bitPattern; withUnsafeBytes(of: &v) { h.update(bufferPointer: $0) } }
         func put(_ x: Int) { put(Double(x)) }
@@ -677,21 +680,29 @@ enum SegmentCache {
         let (w, hgt) = options.resolution.size
         put(w); put(hgt); put(options.fps); put(options.codec.rawValue); put(options.videoBitrate)
         put("x264-veryfast-abr x265-medium-crf18-aq3 hw-q0.95")        // the encoder settings
-        put(start); put(count)
-        put(style.fallSeconds); put(style.background); put(style.fullKeyboard ? 1 : 0); put(style.glow ? 1 : 0)
+        put(start); put(count); put(timeOffset)
+        put(style.fallSeconds); put(style.background); put(style.keyboard.rawValue); put(style.glow ? 1 : 0)
+        put(style.velocity ? 1 : 0); put(style.gridLines ? 1 : 0); put(style.noteNames ? 1 : 0)
+        if let media = style.backgroundMedia { put(media.id); put(Double(style.backgroundDim)) }
+        if let mark = style.watermark { put(mark.text); put(mark.logoID); put(mark.corner.rawValue) }
         put(Double(style.faintOpacity)); put(style.mode.rawValue); put(style.keyFade)
         put(MetalRenderer.shared != nil ? "gpu" : "cpu")   // the two renderers differ by a fraction of a colour level
         put(style.legendCorner.rawValue)
         for e in style.legend { put(e.title); put(e.color); put(e.faint ? 1 : 0) }
-        let layout = KeyLayout(song: song, fullKeyboard: style.fullKeyboard, width: CGFloat(w))
+        let layout = KeyLayout(song: song, keyboard: style.keyboard, width: CGFloat(w))
         put(layout.lo); put(layout.hi)
 
         // The notes that can appear in this segment, with how each one is drawn.
-        let first = Double(start) / Double(options.fps) - Song.leadIn
-        let last = Double(start + count - 1) / Double(options.fps) - Song.leadIn
+        let first = timeOffset + Double(start) / Double(options.fps) - Song.leadIn
+        let last = timeOffset + Double(start + count - 1) / Double(options.fps) - Song.leadIn
+        if let card = style.titleCard, first + Song.leadIn < card.seconds { put(card.title); put(card.subtitle); put(card.seconds) }
+        if style.gridLines {
+            for g in song.grid where g.time >= first - 0.1 && g.time <= last + style.fallSeconds { put(g.time); put(g.bar ? 1 : 0) }
+        }
         for n in song.notes where n.end >= first && n.start <= last + style.fallSeconds {
             if style.hidden.contains(n.part) || !layout.contains(n.pitch) { continue }   // not drawn: doesn't matter
-            put(n.pitch); put(n.start); put(n.end); put(style.color(n.part))
+            put(n.pitch); put(n.start); put(n.end); put(style.color(n.part)); put(style.rank(of: n.part))
+            if style.velocity { put(n.velocity) }
             put(style.faint.contains(n.part) ? 1 : 0)
         }
         return h.finalize().map { String(format: "%02x", $0) }.joined()

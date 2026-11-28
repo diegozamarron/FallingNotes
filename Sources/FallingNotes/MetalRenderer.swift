@@ -26,6 +26,7 @@ final class MetalRenderer: @unchecked Sendable {
     private let shapePSO: MTLRenderPipelineState
     private let additivePSO: MTLRenderPipelineState
     private let compositePSO: MTLRenderPipelineState
+    private let picturePSO: MTLRenderPipelineState
     private let nv12PSO: MTLComputePipelineState
     private let bgraPSO: MTLComputePipelineState
     /// Limits frames in flight (each holds full-size 16-bit textures). The GPU work per frame is tiny, so a few is plenty.
@@ -34,6 +35,7 @@ final class MetalRenderer: @unchecked Sendable {
     private let lock = NSLock()
     private var free: [Resources] = []
     private var legendCache: [(key: String, texture: MTLTexture)] = []
+    private var pictureCache: [(image: CGImage, texture: MTLTexture)] = []   // the image is kept so its identity stays unique
 
     /// Everything one frame in flight needs. Recycled between frames.
     private final class Resources {
@@ -64,6 +66,7 @@ final class MetalRenderer: @unchecked Sendable {
         case beginGroup
         case endGroup
         case legend
+        case picture(Picture)
     }
 
     init?() {
@@ -86,11 +89,11 @@ final class MetalRenderer: @unchecked Sendable {
             return try? device.makeRenderPipelineState(descriptor: d)
         }
         guard let s = pipeline("fs_shape", additive: false), let a = pipeline("fs_shape", additive: true),
-              let c = pipeline("fs_composite", additive: false),
+              let c = pipeline("fs_composite", additive: false), let pic = pipeline("fs_picture", additive: false),
               let fn = library.makeFunction(name: "nv12"), let nv = try? device.makeComputePipelineState(function: fn),
               let fb = library.makeFunction(name: "to_bgra"), let bg = try? device.makeComputePipelineState(function: fb)
         else { return nil }
-        shapePSO = s; additivePSO = a; compositePSO = c; nv12PSO = nv; bgraPSO = bg
+        shapePSO = s; additivePSO = a; compositePSO = c; picturePSO = pic; nv12PSO = nv; bgraPSO = bg
         var cache: CVMetalTextureCache?
         guard CVMetalTextureCacheCreate(nil, nil, device, nil, &cache) == kCVReturnSuccess, let cache else { return nil }
         textureCache = cache
@@ -233,6 +236,31 @@ final class MetalRenderer: @unchecked Sendable {
         return tex
     }
 
+    /// An image as a texture (premultiplied BGRA, sRGB values), kept while it is in use: text, logos and the frames of
+    /// a background video are placed again and again.
+    private func pictureTexture(_ image: CGImage) -> MTLTexture? {
+        let id = ObjectIdentifier(image)
+        lock.lock()
+        if let hit = pictureCache.first(where: { ObjectIdentifier($0.image) == id }) { lock.unlock(); return hit.texture }
+        lock.unlock()
+        let w = image.width, h = image.height
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
+              let data = ctx.data else { return nil }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
+        d.usage = .shaderRead
+        d.storageMode = .shared
+        guard let tex = device.makeTexture(descriptor: d) else { return nil }
+        tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: data, bytesPerRow: w * 4)
+        lock.lock()
+        pictureCache.append((image, tex))
+        if pictureCache.count > 160 { pictureCache.removeFirst(40) }
+        lock.unlock()
+        return tex
+    }
+
     // MARK: Encoding
 
     private var grayCache: [SIMD2<Float>: SIMD4<Float>] = [:]
@@ -309,6 +337,8 @@ final class MetalRenderer: @unchecked Sendable {
                 items.append(.endGroup)
             case .legend:
                 items.append(.legend)
+            case .picture(let p):
+                items.append(.picture(p))
             }
         }
         // The group's fade amount comes with its begin op; pair them up.
@@ -348,6 +378,21 @@ final class MetalRenderer: @unchecked Sendable {
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: 1)
         }
 
+        func drawPicture(_ p: Picture, _ tex: MTLTexture) {
+            var one = Inst()
+            let iw = Float(tex.width), ih = Float(tex.height)
+            let s = p.src ?? CGRect(x: 0, y: 0, width: CGFloat(iw), height: CGFloat(ih))
+            one.box = SIMD4(Float(p.dest.minX), Float(p.dest.minY), Float(p.dest.width), Float(p.dest.height))
+            one.c0 = SIMD4(Float(s.minX) / iw, Float(s.minY) / ih, Float(s.maxX) / iw, Float(s.maxY) / ih)
+            one.h = SIMD4(7, 0, 0, 0)
+            one.g = SIMD4(Float(p.alpha), 0, 0, 0)
+            enc.setRenderPipelineState(picturePSO)
+            enc.setVertexBytes(&one, length: stride, index: 0)
+            enc.setFragmentBytes(&one, length: stride, index: 0)
+            enc.setFragmentTexture(tex, index: 0)
+            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: 1)
+        }
+
         for item in items {
             switch item {
             case .run(let range, let additive):
@@ -377,6 +422,8 @@ final class MetalRenderer: @unchecked Sendable {
                 }
             case .legend:
                 if let tex = legendTexture(scene, style: style) { composite(tex, alpha: 1) }
+            case .picture(let p):
+                if let tex = pictureTexture(p.image) { drawPicture(p, tex) }
             }
         }
         enc.endEncoding()
@@ -480,6 +527,17 @@ final class MetalRenderer: @unchecked Sendable {
                                  texture2d<float, access::read> tex [[texture(0)]]) {
         float4 c = tex.read(uint2(in.pos.xy));
         return c * insts[in.inst].g.x;
+    }
+
+    // An image placed in a box: I.box is where it goes, I.c0 the part of the texture shown (u0, v0, u1, v1).
+    constexpr sampler pictureSampler(filter::linear, address::clamp_to_edge);
+    fragment float4 fs_picture(VOut in [[stage_in]], device const Inst* insts [[buffer(0)]],
+                               texture2d<float> tex [[texture(0)]]) {
+        Inst I = insts[in.inst];
+        float2 p = in.pos.xy;
+        float2 t = clamp((p - I.box.xy) / I.box.zw, 0.0, 1.0);
+        float cov = boxCov(p, float4(I.box.xy, I.box.xy + I.box.zw));
+        return tex.sample(pictureSampler, mix(I.c0.xy, I.c0.zw, t)) * (I.g.x * cov);
     }
 
     // A fixed pattern (the same on every frame, so it can't shimmer) of noise between -1 and 1 that is

@@ -56,7 +56,55 @@ extension AppModel {
 
     func groupIndex(containing part: Int) -> Int? { groups.firstIndex { $0.members.contains(part) } }
 
-    var ungroupedParts: [Int] { parts.indices.filter { groupIndex(containing: $0) == nil } }
+    var ungroupedParts: [Int] { ordered(parts.indices.filter { groupIndex(containing: $0) == nil }) }
+
+    // MARK: Order
+
+    /// The given instruments in list order.
+    func ordered(_ indices: [Int]) -> [Int] {
+        let rank = Dictionary(uniqueKeysWithValues: order.enumerated().map { ($1, $0) })
+        return indices.sorted { (rank[$0] ?? $0) < (rank[$1] ?? $1) }
+    }
+
+    /// Every instrument as the list shows them: the groups first, then the rest. The key follows this order.
+    var displayOrder: [Int] {
+        groups.flatMap { ordered($0.members.filter { parts.indices.contains($0) }) } + ungroupedParts
+    }
+
+    /// The instruments that share a list with `part`: its group, or the ungrouped ones.
+    private func siblings(of part: Int) -> [Int] {
+        if let g = groupIndex(containing: part) { return ordered(groups[g].members) }
+        return ungroupedParts
+    }
+
+    func canReorder(_ a: Int, with b: Int) -> Bool { a != b && siblings(of: a).contains(b) }
+
+    /// Moves `part` to where `target` is (before it when moving up, after it when moving down).
+    func move(_ part: Int, onto target: Int) {
+        guard canReorder(part, with: target), let from = order.firstIndex(of: part), let to = order.firstIndex(of: target) else { return }
+        var next = order
+        next.remove(at: from)
+        next.insert(part, at: to)
+        order = next
+    }
+
+    /// One place up (-1) or down (+1) in its list.
+    func nudge(_ part: Int, by step: Int) {
+        let list = siblings(of: part)
+        guard let at = list.firstIndex(of: part), list.indices.contains(at + step) else { return }
+        move(part, onto: list[at + step])
+    }
+
+    func canNudge(_ part: Int, by step: Int) -> Bool {
+        let list = siblings(of: part)
+        guard let at = list.firstIndex(of: part) else { return false }
+        return list.indices.contains(at + step)
+    }
+
+    func nudgeGroup(_ id: UUID, by step: Int) {
+        guard let g = groups.firstIndex(where: { $0.id == id }), groups.indices.contains(g + step) else { return }
+        groups.swapAt(g, g + step)
+    }
 
     func familyOf(_ i: Int) -> Family {
         guard let song, song.parts.indices.contains(i), parts.indices.contains(i) else { return .other }
@@ -121,6 +169,8 @@ extension AppModel {
 
     func setAudible(_ indices: [Int], _ on: Bool) { indices.forEach { setAudible($0, on) } }
 
+    func setSolo(_ indices: [Int], _ on: Bool) { indices.forEach { setSolo($0, on) } }
+
     func setColor(_ indices: [Int], _ color: Color) {
         for i in indices where parts.indices.contains(i) { parts[i].color = color }
     }
@@ -157,6 +207,12 @@ extension AppModel {
 
     func commonAudible(_ indices: [Int]) -> Bool? {
         let values = indices.compactMap { parts.indices.contains($0) ? parts[$0].audible : nil }
+        guard let first = values.first, values.allSatisfy({ $0 == first }) else { return nil }
+        return first
+    }
+
+    func commonSolo(_ indices: [Int]) -> Bool? {
+        let values = indices.compactMap { parts.indices.contains($0) ? parts[$0].solo : nil }
         guard let first = values.first, values.allSatisfy({ $0 == first }) else { return nil }
         return first
     }

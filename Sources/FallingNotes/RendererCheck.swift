@@ -12,13 +12,20 @@ func checkRenderers(song: Song) -> Bool {
     let space = CGColorSpace(name: CGColorSpace.sRGB)!
     var ok = true
     for mode in VisualMode.allCases {
-        for (label, variant) in [("plain", false), ("faint part, hidden part, legend, short keyboard", true)] {
+        for (label, variant) in [("plain", 0), ("faint part, hidden part, legend, short keyboard", 1),
+                                 ("picture background, grid, velocity, note names, title, watermark", 2)] {
             for t in [3.0, 40.0, 100.0] {
                 var style = Style()
                 style.mode = mode
                 style.trackColors = Palette.defaults
-                if variant {
-                    style.faint = [1]; style.hidden = [2]; style.fullKeyboard = false
+                if variant == 2 {
+                    style.velocity = true; style.gridLines = true; style.noteNames = true; style.keyboard = .keys61
+                    style.backgroundMedia = testBackground()
+                    style.titleCard = TitleCard(title: "Title of the piece", subtitle: "Composer", seconds: 5)
+                    style.watermark = Watermark(text: "example.com", logo: testBackground().frame(at: 0), logoID: "test", corner: .bottomRight)
+                }
+                if variant == 1 {
+                    style.faint = [1]; style.hidden = [2]; style.keyboard = .fit
                     style.legend = [LegendEntry(title: "Piano", color: Palette.defaults[0], faint: false),
                                     LegendEntry(title: "Strings", color: Palette.defaults[1], faint: true)]
                 }
@@ -47,4 +54,16 @@ func checkRenderers(song: Song) -> Bool {
         }
     }
     return ok
+}
+
+/// A smooth, non-square picture, so the check also covers placing and cropping a picture.
+private func testBackground() -> BackgroundMedia {
+    let (w, h) = (400, 300)
+    let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                        bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)!
+    let gradient = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB)!,
+                              colors: [CGColor(srgbRed: 0.9, green: 0.3, blue: 0.2, alpha: 1), CGColor(srgbRed: 0.1, green: 0.3, blue: 0.9, alpha: 1)] as CFArray,
+                              locations: [0, 1])!
+    ctx.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: w, y: h), options: [])
+    return BackgroundMedia(url: URL(fileURLWithPath: "/"), id: "test", frames: [ctx.makeImage()!], fps: 1)
 }

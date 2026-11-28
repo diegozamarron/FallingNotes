@@ -119,21 +119,44 @@ struct LookMenu: View {
     }
 }
 
-/// Speaker button. `audible` is nil when the instruments it controls differ.
+/// The small lettered tile used for Mute (M) and Solo (S), like on a mixing desk. `lit` is nil when the instruments it
+/// controls differ.
+struct LetterBadge: View {
+    let letter: String
+    let lit: Bool?
+    let tint: Color
+
+    var body: some View {
+        Text(letter)
+            .font(.system(size: 11.5, weight: .bold, design: .rounded))
+            .foregroundStyle(lit == true ? Color.black.opacity(0.8) : lit == nil ? Color.purple : Color.primary.opacity(0.55))
+            .frame(width: 24, height: 26)
+            .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(lit == true ? tint : lit == nil ? Color.purple.opacity(0.17) : Color.primary.opacity(0.07)))
+    }
+}
+
+/// M: silences the instrument in the audio (it can still be seen). `audible` is nil when the instruments it controls differ.
 struct MuteButton: View {
     let audible: Bool?
     let toggle: () -> Void
 
     var body: some View {
-        Button(action: toggle) {
-            switch audible {
-            case .some(true): IconBadge(systemImage: "speaker.wave.2.fill", tint: .accentColor)
-            case .some(false): IconBadge(systemImage: "speaker.slash.fill", tint: .red)
-            case .none: IconBadge(systemImage: "speaker.wave.1", tint: .purple)
-            }
-        }
-        .buttonStyle(.plain)
-        .help(audible == true ? "Mute in the audio" : "Unmute in the audio")
+        Button(action: toggle) { LetterBadge(letter: "M", lit: audible.map { !$0 }, tint: .orange) }
+            .buttonStyle(.plain)
+            .help(audible == false ? "Unmute (select instruments and press M)" : "Mute in the audio (select instruments and press M)")
+    }
+}
+
+/// S: while any instrument is soloed, only the soloed ones are heard.
+struct SoloButton: View {
+    let solo: Bool?
+    let toggle: () -> Void
+
+    var body: some View {
+        Button(action: toggle) { LetterBadge(letter: "S", lit: solo, tint: .yellow) }
+            .buttonStyle(.plain)
+            .help(solo == true ? "Stop soloing (select instruments and press S)" : "Solo: hear only the soloed instruments (select instruments and press S)")
     }
 }
 
@@ -267,10 +290,6 @@ struct InstrumentsCard: View {
                     if !model.selection.isEmpty { SelectionBar() }
                     ForEach(model.groups) { group in GroupSection(group: group) }
                     ForEach(model.ungroupedParts, id: \.self) { i in PartRow(index: i) }
-                    Text("Tick the circles to select several instruments, then change them together or group them. Eye: show, fade into the background, or hide the notes. Speaker: mute the sound.")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.tertiary)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
@@ -313,6 +332,9 @@ struct SelectionBar: View {
                 MuteButton(audible: model.commonAudible(idx)) {
                     model.setAudible(idx, !(model.commonAudible(idx) ?? false))
                 }
+                SoloButton(solo: model.commonSolo(idx)) {
+                    model.setSolo(idx, !(model.commonSolo(idx) ?? false))
+                }
                 Spacer(minLength: 0)
             }
             InstrumentButton(program: model.commonProgram(idx)) { model.setProgram(idx, $0) }
@@ -330,7 +352,7 @@ struct GroupSection: View {
     let group: PartGroup
 
     var body: some View {
-        let members = group.members.filter { model.parts.indices.contains($0) }
+        let members = model.ordered(group.members.filter { model.parts.indices.contains($0) })
         let memberSet = Set(members)
         let allSelected = memberSet.isSubset(of: model.selection)
         let someSelected = !memberSet.isDisjoint(with: model.selection)
@@ -368,7 +390,15 @@ struct GroupSection: View {
                 MuteButton(audible: model.commonAudible(members)) {
                     model.setAudible(members, !(model.commonAudible(members) ?? false))
                 }
+                SoloButton(solo: model.commonSolo(members)) {
+                    model.setSolo(members, !(model.commonSolo(members) ?? false))
+                }
                 Menu {
+                    Button("Move Up") { model.nudgeGroup(group.id, by: -1) }
+                        .disabled(model.groups.first?.id == group.id)
+                    Button("Move Down") { model.nudgeGroup(group.id, by: 1) }
+                        .disabled(model.groups.last?.id == group.id)
+                    Divider()
                     Button("Select members") { model.selection.formUnion(memberSet) }
                     Button("Ungroup", role: .destructive) { model.ungroup(group.id) }
                 } label: {
@@ -402,6 +432,7 @@ struct PartRow: View {
     @EnvironmentObject var model: AppModel
     let index: Int
     @State private var expanded = false
+    @State private var dropTarget = false
 
     var body: some View {
         if let song = model.song, model.parts.indices.contains(index), song.parts.indices.contains(index) {
@@ -411,6 +442,15 @@ struct PartRow: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
+                    Image(systemName: "line.3.horizontal")
+                        .font(.system(size: 11, weight: .semibold)).foregroundStyle(.tertiary)
+                        .frame(width: 12, height: 26)
+                        .contentShape(Rectangle())
+                        .draggable("part:\(index)") {
+                            Text(model.displayName(index)).font(.system(size: 13, weight: .semibold))
+                                .padding(8).background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
+                        }
+                        .help("Drag to change the order. Higher in the list = drawn on top where instruments overlap, and listed first in the key.")
                     Button { model.toggleSelected(index) } label: { SelectDot(selected: selected) }
                         .buttonStyle(.plain)
                         .help("Select")
@@ -439,6 +479,7 @@ struct PartRow: View {
 
                     LookMenu(look: state.look) { model.setLook(index, $0) }
                     MuteButton(audible: state.audible) { model.setAudible(index, !state.audible) }
+                    SoloButton(solo: state.solo) { model.setSolo(index, !state.solo) }
                 }
 
                 if expanded {
@@ -451,14 +492,24 @@ struct PartRow: View {
                         InstrumentButton(program: state.program) { model.setProgram(index, $0) }
                     }
                     VolumeControl(value: state.volume) { model.setVolume(index, $0) }
-                        .opacity(state.audible ? 1 : 0.45)
+                        .opacity(model.effectiveAudible(index) ? 1 : 0.45)
                 }
             }
             .padding(10)
             .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(selected ? Color.accentColor.opacity(0.13) : Color.primary.opacity(0.045)))
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(selected ? Color.accentColor.opacity(0.5) : Color.clear))
+                .strokeBorder(dropTarget ? Color.accentColor : selected ? Color.accentColor.opacity(0.5) : Color.clear, lineWidth: dropTarget ? 2 : 1))
+            .dropDestination(for: String.self) { items, _ in
+                guard let item = items.first, item.hasPrefix("part:"), let from = Int(item.dropFirst(5)),
+                      model.canReorder(from, with: index) else { return false }
+                model.move(from, onto: index)
+                return true
+            } isTargeted: { dropTarget = $0 }
+            .contextMenu {
+                Button("Move Up") { model.nudge(index, by: -1) }.disabled(!model.canNudge(index, by: -1))
+                Button("Move Down") { model.nudge(index, by: 1) }.disabled(!model.canNudge(index, by: 1))
+            }
         }
     }
 
@@ -486,6 +537,7 @@ struct SoundCard: View {
                 }
                 .controlSize(.small)
                 if model.song != nil { OwnAudioSection() }
+                if model.song != nil { TransposeSpeedSection() }
                 if model.song != nil && model.customAudio == nil {
                     Button { model.resetInstruments() } label: {
                         Label("Reset instruments to the MIDI file's", systemImage: "arrow.counterclockwise")
@@ -494,6 +546,34 @@ struct SoundCard: View {
                 }
             }
         }
+    }
+}
+
+/// Move the whole song up or down, or play it faster or slower. Both apply to the preview and the video.
+struct TransposeSpeedSection: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        let locked = model.customAudio != nil
+        VStack(alignment: .leading, spacing: 8) {
+            Divider()
+            SettingRow("Transpose") {
+                Text(model.transpose == 0 ? "off" : "\(model.transpose > 0 ? "+" : "")\(model.transpose) semitones")
+                    .font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
+                Stepper("", value: Binding(get: { model.transpose }, set: { model.setTranspose($0) }), in: -24...24)
+                    .labelsHidden().controlSize(.small)
+            }
+            SettingRow("Speed") {
+                Text("\(Int((model.tempo * 100).rounded()))%")
+                    .font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
+                Stepper("", value: Binding(get: { model.tempo }, set: { model.setTempo(($0 * 100).rounded() / 100) }),
+                        in: 0.25...4, step: 0.05)
+                    .labelsHidden().controlSize(.small)
+            }
+            .help("Plays the whole song faster or slower; the video gets shorter or longer to match.")
+        }
+        .disabled(locked)
+        .help(locked ? "Off while your own audio is used: a recording can't be transposed or sped up here." : "")
     }
 }
 
@@ -510,6 +590,7 @@ struct OwnAudioSection: View {
                     .font(.system(size: 12.5)).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 4)
                 Button(model.customAudio == nil ? "Choose…" : "Change…") { model.chooseAudio() }
+                    .help("Use a recording of this song (for example exported from MuseScore from the same MIDI file) instead of the built-in sounds")
                 if model.customAudio != nil { Button("Remove") { model.setCustomAudio(nil) } }
             }
             .controlSize(.small)
@@ -523,13 +604,7 @@ struct OwnAudioSection: View {
                     Stepper("", value: Binding(get: { custom.offset }, set: { model.setAudioOffset($0) }), in: -10...10, step: 0.05)
                         .labelsHidden().controlSize(.small)
                 }
-                Text("Plays instead of the instrument sounds, starting with the first beat of the MIDI file, so audio exported from the same score lines up. Use Nudge if it's slightly early or late. Instrument sound settings are off while this is used.")
-                    .font(.system(size: 10.5)).foregroundStyle(.tertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else {
-                Text("Optional: use a recording of this song, such as audio exported from MuseScore from the same MIDI file.")
-                    .font(.system(size: 10.5)).foregroundStyle(.tertiary)
-                    .fixedSize(horizontal: false, vertical: true)
+                .help("Plays instead of the instrument sounds, starting with the first beat of the MIDI file. Nudge it if it's slightly early or late.")
             }
         }
     }
@@ -563,6 +638,84 @@ struct VisualModeButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .help(mode.detail)
+    }
+}
+
+/// A collapsible group for the settings most people leave alone. Whether it is open is remembered.
+struct AdvancedSection<Content: View>: View {
+    @AppStorage private var open: Bool
+    let content: Content
+
+    init(_ key: String, @ViewBuilder content: () -> Content) {
+        _open = AppStorage(wrappedValue: false, key)
+        self.content = content()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button { withAnimation(.easeInOut(duration: 0.15)) { open.toggle() } } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold))
+                        .rotationEffect(.degrees(open ? 90 : 0))
+                    Text("Advanced").font(.system(size: 12, weight: .medium))
+                    Spacer(minLength: 0)
+                }
+                .foregroundStyle(.secondary)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if open { VStack(spacing: 10) { content } }
+        }
+    }
+}
+
+/// A slider with its value written next to it.
+struct ValueSlider: View {
+    let value: Binding<Double>
+    let range: ClosedRange<Double>
+    let format: (Double) -> String
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Slider(value: value, in: range).frame(width: 130).controlSize(.small)
+            Text(format(value.wrappedValue))
+                .font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary).frame(width: 36, alignment: .trailing)
+        }
+    }
+}
+
+struct SwitchRow: View {
+    let label: String
+    let isOn: Binding<Bool>
+    var body: some View {
+        SettingRow(label) { Toggle("", isOn: isOn).labelsHidden().toggleStyle(.switch).controlSize(.small) }
+    }
+}
+
+/// Saved looks: apply one, save the current one, delete one.
+struct PresetsMenu: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        Menu {
+            ForEach(model.presetNames, id: \.self) { name in
+                Button(name) { model.applyPreset(name) }
+            }
+            if !model.presetNames.isEmpty { Divider() }
+            Button("Save Current Look…") { model.saveLookAsPreset() }
+            if !model.presetNames.isEmpty {
+                Menu("Delete") {
+                    ForEach(model.presetNames, id: \.self) { name in Button(name, role: .destructive) { model.deletePreset(name) } }
+                }
+            }
+        } label: {
+            Label("Presets", systemImage: "square.stack")
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .controlSize(.small)
+        .help("Save the style, extras and export choices under a name, and bring them back with one click")
     }
 }
 
@@ -570,58 +723,174 @@ struct LookCard: View {
     @EnvironmentObject var model: AppModel
 
     var body: some View {
-        Card("Look", icon: "paintbrush") {
+        Card("Look", icon: "paintbrush", accessory: { PresetsMenu() }) {
             VStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Video style").font(.system(size: 12.5))
                     HStack(spacing: 6) {
                         ForEach(VisualMode.allCases) { VisualModeButton(mode: $0, selection: $model.visualMode) }
                     }
-                    Text(model.visualMode.detail)
-                        .font(.system(size: 10.5)).foregroundStyle(.tertiary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if model.visualMode != .simple {
-                    SettingRow("Key fade") {
-                        Slider(value: $model.keyFade, in: 0...1.5).frame(width: 130).controlSize(.small)
-                        Text(model.keyFade < 0.05 ? "off" : String(format: "%.1fs", model.keyFade))
-                            .font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary).frame(width: 32, alignment: .trailing)
-                    }
-                }
-                SettingRow("Fall time") {
-                    Slider(value: $model.fallSeconds, in: 1...3).frame(width: 130).controlSize(.small)
-                    Text(String(format: "%.1fs", model.fallSeconds))
-                        .font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary).frame(width: 32, alignment: .trailing)
-                }
-                SettingRow("Faint opacity") {
-                    Slider(value: $model.faintOpacity, in: 0.1...0.7).frame(width: 130).controlSize(.small)
-                    Text("\(Int((model.faintOpacity * 100).rounded()))%")
-                        .font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary).frame(width: 32, alignment: .trailing)
-                }
-                SettingRow("Full 88-key keyboard") {
-                    Toggle("", isOn: $model.fullKeyboard).labelsHidden().toggleStyle(.switch).controlSize(.small)
-                }
-                SettingRow("Glow on active notes") {
-                    Toggle("", isOn: $model.glow).labelsHidden().toggleStyle(.switch).controlSize(.small)
-                }
-                SettingRow("Show a key") {
-                    Toggle("", isOn: $model.showKey).labelsHidden().toggleStyle(.switch).controlSize(.small)
-                }
-                if model.showKey {
-                    SettingRow("Key position") {
-                        Picker("", selection: $model.keyCorner) {
-                            ForEach(LegendCorner.allCases) { Text($0.label).tag($0) }
-                        }
-                        .labelsHidden().pickerStyle(.segmented).frame(width: 140).controlSize(.small)
-                    }
-                    Text("Lists each visible instrument with its colour. Rename instruments by opening them in the list.")
-                        .font(.system(size: 10.5)).foregroundStyle(.tertiary)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
                 SettingRow("Background") {
+                    if model.loadingBackground {
+                        ProgressView().controlSize(.small)
+                    } else if let media = model.backgroundMedia {
+                        Text(media.url.lastPathComponent).font(.system(size: 11)).foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(.middle).frame(maxWidth: 110)
+                        Button { model.clearBackground() } label: { Image(systemName: "xmark.circle.fill") }
+                            .buttonStyle(.plain).foregroundStyle(.secondary).help("Remove the background picture or video")
+                    }
+                    Button { model.chooseBackground() } label: { Image(systemName: "photo") }
+                        .controlSize(.small)
+                        .help("Show a picture or a short video behind the notes. A video repeats when it is shorter than the song.")
                     ColorChoiceButton(selection: $model.background, presets: Palette.backgrounds, diameter: 22)
                 }
+                if model.backgroundMedia != nil {
+                    SettingRow("Background dimming") {
+                        ValueSlider(value: $model.backgroundDim, range: 0...0.95) { "\(Int(($0 * 100).rounded()))%" }
+                    }
+                }
+                AdvancedSection("advancedLook") { LookAdvanced() }
             }
+        }
+    }
+}
+
+struct LookAdvanced: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        SettingRow("Fall time") { ValueSlider(value: $model.fallSeconds, range: 1...3) { String(format: "%.1fs", $0) } }
+        if model.visualMode != .simple {
+            SettingRow("Key fade") {
+                ValueSlider(value: $model.keyFade, range: 0...1.5) { $0 < 0.05 ? "off" : String(format: "%.1fs", $0) }
+            }
+            .help("How long a key takes to fade out after its note ends")
+        }
+        SettingRow("Faint opacity") {
+            ValueSlider(value: $model.faintOpacity, range: 0.1...0.7) { "\(Int(($0 * 100).rounded()))%" }
+        }
+        .help("How visible the instruments set to faint are")
+        SettingRow("Keyboard") {
+            Picker("", selection: $model.keyboard) {
+                ForEach(KeyboardRange.allCases) { Text($0.label).tag($0) }
+            }
+            .labelsHidden().fixedSize()
+        }
+        .help("Notes outside the keyboard aren't shown")
+        SwitchRow(label: "Glow on active notes", isOn: $model.glow)
+        SwitchRow(label: "Brightness follows velocity", isOn: $model.velocityBrightness)
+            .help("Softly played notes are dimmer, hard ones brighter")
+        SwitchRow(label: "Measure and beat lines", isOn: $model.measureLines)
+            .help("Faint lines at every beat, stronger at every measure, from the file's time signature")
+        SwitchRow(label: "Note names on the keys", isOn: $model.noteNames)
+        SwitchRow(label: "Show a key", isOn: $model.showKey)
+            .help("Lists each visible instrument with its colour, in the order of the instrument list")
+        if model.showKey {
+            SettingRow("Key position") {
+                Picker("", selection: $model.keyCorner) {
+                    ForEach(LegendCorner.allCases) { Text($0.label).tag($0) }
+                }
+                .labelsHidden().pickerStyle(.segmented).frame(width: 140).controlSize(.small)
+            }
+        }
+        SwitchRow(label: "Title at the start", isOn: $model.showTitleCard)
+            .help("Fades in over the first seconds of the video. The text is remembered for each song.")
+        if model.showTitleCard {
+            TextField("Title", text: $model.cardTitle).textFieldStyle(.roundedBorder).controlSize(.small)
+            TextField("Subtitle (composer, arranger…)", text: $model.cardSubtitle).textFieldStyle(.roundedBorder).controlSize(.small)
+            SettingRow("Shown for") { ValueSlider(value: $model.cardSeconds, range: 2...15) { String(format: "%.0fs", $0) } }
+        }
+        SwitchRow(label: "Watermark", isOn: $model.showWatermark)
+            .help("A line of text, a logo, or both, in a corner for the whole video")
+        if model.showWatermark {
+            TextField("Text", text: $model.watermarkText).textFieldStyle(.roundedBorder).controlSize(.small)
+            SettingRow("Logo") {
+                if model.watermarkLogo != nil {
+                    Text(URL(fileURLWithPath: model.watermarkLogoID).lastPathComponent)
+                        .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).frame(maxWidth: 110)
+                    Button { model.setLogo(path: nil) } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain).foregroundStyle(.secondary)
+                }
+                Button("Choose…") { model.chooseLogo() }.controlSize(.small)
+            }
+            SettingRow("Corner") {
+                Picker("", selection: $model.watermarkCorner) {
+                    ForEach(ScreenCorner.allCases) { Text($0.label).tag($0) }
+                }
+                .labelsHidden().fixedSize()
+            }
+        }
+    }
+}
+
+/// How much of the song to export.
+struct ExportRangeSection: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text("Range").font(.system(size: 12.5))
+                Spacer(minLength: 4)
+                Button("Start here") { model.setRangeIn(model.videoTime()) }
+                    .help("Start the video at the playhead (I)")
+                Button("End here") { model.setRangeOut(model.videoTime()) }
+                    .help("End the video at the playhead (O)")
+                Button { model.clearRange() } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
+                    .disabled(model.rangeIn == nil && model.rangeOut == nil)
+                    .help("Export the whole song")
+            }
+            .controlSize(.small)
+            Text(rangeText).font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit()
+            if model.anySolo {
+                Label("Solo is on: only the soloed instruments will be heard in the video.", systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11)).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var rangeText: String {
+        guard model.rangeIn != nil || model.rangeOut != nil else { return "The whole song" }
+        func f(_ t: Double) -> String { formatClock(max(0, t - Song.leadIn)) }
+        return "From \(f(model.rangeIn ?? 0)) to \(model.rangeOut.map(f) ?? "the end")"
+    }
+}
+
+struct ExportAdvanced: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        SwitchRow(label: "Include audio", isOn: $model.includeAudio)
+        SettingRow("Encoding") {
+            Picker("", selection: $model.encodingMode) {
+                ForEach(EncodingMode.allCases) { Text($0.label(for: model.codec)).tag($0) }
+            }
+            .labelsHidden().fixedSize()
+        }
+        .help("Best quality encodes on the CPU (x264 for H.264, x265 for HEVC): the smallest files for the quality, and the grain that prevents banding stays intact. Hardware uses the Mac's video encoder: it keeps the CPU cool and quiet, files are larger, and it is faster for HEVC but slower for H.264.")
+        SettingRow("End padding") { ValueSlider(value: $model.tailSeconds, range: 0...10) { String(format: "%.1fs", $0) } }
+            .help("How long the video stays after the last note")
+        SettingRow("Master volume") { ValueSlider(value: $model.masterVolume, range: 0...1.5) { "\(Int(($0 * 100).rounded()))%" } }
+        SettingRow("Fade in") { ValueSlider(value: $model.fadeIn, range: 0...10) { $0 < 0.05 ? "off" : String(format: "%.1fs", $0) } }
+            .help("Fades the exported audio in from silence")
+        SettingRow("Fade out") { ValueSlider(value: $model.fadeOut, range: 0...10) { $0 < 0.05 ? "off" : String(format: "%.1fs", $0) } }
+            .help("Fades the exported audio out to silence at the end")
+        if model.song != nil {
+            HStack(spacing: 8) {
+                Button { model.exportAudio() } label: {
+                    Label(model.exportingAudio ? "Saving…" : "Audio Only…", systemImage: "waveform").frame(maxWidth: .infinity)
+                }
+                .disabled(model.exportingAudio)
+                .help("Save just the sound for the chosen range, as .m4a or .wav")
+                Button { model.saveFrame() } label: {
+                    Label("Frame as PNG…", systemImage: "photo").frame(maxWidth: .infinity)
+                }
+                .help("Save the picture on screen at the export size (⇧⌘S), for a thumbnail")
+            }
+            .controlSize(.small)
         }
     }
 }
@@ -651,24 +920,15 @@ struct ExportCard: View {
                     }
                     .labelsHidden().fixedSize()
                 }
-                SettingRow("Include audio") {
-                    Toggle("", isOn: $model.includeAudio).labelsHidden().toggleStyle(.switch).controlSize(.small)
-                }
-                SettingRow("Encoding") {
-                    Picker("", selection: $model.encodingMode) {
-                        ForEach(EncodingMode.allCases) { Text($0.label(for: model.codec)).tag($0) }
-                    }
-                    .labelsHidden().fixedSize()
-                }
-                .help("Best quality encodes on the CPU (x264 for H.264, x265 for HEVC): the smallest files for the quality, and the grain that prevents banding stays intact. Hardware uses the Mac's video encoder: it keeps the CPU cool and quiet, files are larger, and it is faster for HEVC but slower for H.264.")
+                if model.song != nil { ExportRangeSection() }
+                AdvancedSection("advancedExport") { ExportAdvanced() }
 
                 if let song = model.song, model.exportProgress == nil {
                     let o = model.exportOptions
-                    let bytes = ByteCountFormatter.string(fromByteCount: Int64(o.estimatedBytes(duration: song.totalDuration)),
-                                                          countStyle: .file)
+                    let bytes = ByteCountFormatter.string(fromByteCount: Int64(o.estimatedBytes(of: song)), countStyle: .file)
                     HStack(spacing: 6) {
                         Image(systemName: "info.circle").foregroundStyle(.secondary)
-                        Text("\(formatClock(song.totalDuration)) · \(o.frameCount(duration: song.totalDuration).formatted()) frames · up to \(bytes)"
+                        Text("\(formatClock(o.window(total: song.totalDuration).length)) · \(o.frameCount(of: song).formatted()) frames · up to \(bytes)"
                              + (model.estimatedRenderSeconds().map { " · renders in about \(formatClock($0))" } ?? ""))
                             .foregroundStyle(.secondary)
                         Spacer(minLength: 0)
@@ -682,7 +942,7 @@ struct ExportCard: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     ExportProgressView(progress: p, start: start, videoStart: model.exportVideoStart,
-                                       totalFrames: model.currentJob.map { $0.options.frameCount(duration: $0.song.totalDuration) } ?? 0)
+                                       totalFrames: model.currentJob.map { $0.options.frameCount(of: $0.song) } ?? 0)
                     HStack {
                         Button { model.startExport() } label: { Label("Add to Queue…", systemImage: "text.badge.plus") }
                             .controlSize(.small).disabled(model.song == nil)

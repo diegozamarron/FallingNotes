@@ -8,22 +8,26 @@ import Foundation
 import VideoToolbox
 
 enum Resolution: String, CaseIterable, Identifiable {
-    case p720, p1080, p2160, vertical
+    case p720, p1080, p1440, p2160, vertical, square
     var id: String { rawValue }
     var label: String {
         switch self {
         case .p720: return "1280 × 720"
         case .p1080: return "1920 × 1080"
+        case .p1440: return "2560 × 1440 (1440p)"
         case .p2160: return "3840 × 2160 (4K)"
         case .vertical: return "1080 × 1920 (vertical)"
+        case .square: return "1080 × 1080 (square)"
         }
     }
     var size: (width: Int, height: Int) {
         switch self {
         case .p720: return (1280, 720)
         case .p1080: return (1920, 1080)
+        case .p1440: return (2560, 1440)
         case .p2160: return (3840, 2160)
         case .vertical: return (1080, 1920)
+        case .square: return (1080, 1080)
         }
     }
 }
@@ -40,6 +44,17 @@ struct ExportOptions {
     var codec: VideoCodec = .h264
     var includeAudio = true
     var bitrateScale = 1.0          // testing: multiplies the target bitrate
+    var from = 0.0                  // where the exported part starts on the preview's timeline (seconds)
+    var to: Double?                 // where it ends; nil = the end of the song
+
+    /// The part of the timeline that is exported: its start (on the frame grid) and its length.
+    func window(total: Double) -> (start: Double, length: Double) {
+        let start = min(floor(max(from, 0) * Double(fps)) / Double(fps), max(total - 1.0 / Double(fps), 0))
+        let end = min(to ?? total, total)
+        return (start, max(end - start, 1.0 / Double(fps)))
+    }
+    func frameCount(of song: Song) -> Int { frameCount(duration: window(total: song.totalDuration).length) }
+    func estimatedBytes(of song: Song) -> Int { estimatedBytes(duration: window(total: song.totalDuration).length) }
 
     /// HEVC reaches similar quality at about half the bitrate, which is what makes its files smaller.
     var videoBitrate: Int {
@@ -76,7 +91,8 @@ enum Exporter {
                        progress: @escaping @Sendable (Double) -> Void) async throws {
         let (width, height) = options.resolution.size
         let fps = options.fps
-        let total = song.totalDuration
+        let span = options.window(total: song.totalDuration)
+        let total = span.length
         let frameCount = options.frameCount(duration: total)
 
         // 1. Render the audio first (faster than real time).
@@ -84,7 +100,7 @@ enum Exporter {
             .appendingPathComponent("fallingnotes-\(UUID().uuidString).caf")
         defer { try? FileManager.default.removeItem(at: audioURL) }
         if options.includeAudio {
-            try AudioPlayer.renderAudio(song: song, settings: audio, to: audioURL, duration: total)
+            try AudioPlayer.renderAudio(song: song, settings: audio, to: audioURL, from: span.start, duration: total)
         }
 
         // 2. Set up the writer.
@@ -196,7 +212,7 @@ enum Exporter {
                                            space: colorSpace, bitmapInfo: bitmapInfo) {
                         ctx.translateBy(x: 0, y: CGFloat(height))
                         ctx.scaleBy(x: 1, y: -1)
-                        drawFrame(ctx, size: size, videoTime: Double(frame) / Double(fps), song: song, style: style)
+                        drawFrame(ctx, size: size, videoTime: span.start + Double(frame) / Double(fps), song: song, style: style)
                     }
                     // ...then convert to NV12 here, on this core, so the encoder gets frames in its native format.
                     CVPixelBufferLockBaseAddress(pb, [])

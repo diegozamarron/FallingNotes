@@ -60,6 +60,12 @@ struct Note {
     var end: Double { start + duration }
 }
 
+/// A beat of the song (in seconds from its first beat); `bar` marks the first beat of a measure.
+struct GridLine {
+    var time: Double
+    var bar: Bool
+}
+
 struct Song {
     var url: URL
     var notes: [Note]          // sorted by start
@@ -68,13 +74,38 @@ struct Song {
     var minPitch: Int          // range of pitched (non-drum) notes
     var maxPitch: Int
     var maxDuration: Double
+    var grid: [GridLine] = []  // beats and measures, from the file's time signatures
 
     /// Silence before the first note so notes can fall in from the top.
     static let leadIn: Double = 3.0
-    /// Time after the last note so releases can ring out.
-    static let tail: Double = 1.5
+    /// Time after the last note so releases can ring out (the user can lengthen it).
+    static let defaultTail: Double = 1.5
+    var tail: Double = Song.defaultTail
     /// Full length of the preview/video timeline.
-    var totalDuration: Double { Song.leadIn + duration + Song.tail }
+    var totalDuration: Double { Song.leadIn + duration + tail }
+
+    /// The song moved up or down by `semitones` and played `tempo` times as fast (2 = twice as fast).
+    /// Drums keep their pitches (they are different drums, not different notes); notes that would leave the MIDI range are dropped.
+    func adjusted(transpose semitones: Int, tempo: Double) -> Song {
+        guard semitones != 0 || tempo != 1 else { return self }
+        var s = self
+        s.notes = notes.compactMap { n in
+            var n = n
+            if semitones != 0, !parts[n.part].isDrums {
+                n.pitch += semitones
+                guard (0...127).contains(n.pitch) else { return nil }
+            }
+            n.start /= tempo
+            n.duration /= tempo
+            return n
+        }
+        s.duration = s.notes.map(\.end).max() ?? 0
+        s.maxDuration = maxDuration / tempo
+        s.grid = grid.map { GridLine(time: $0.time / tempo, bar: $0.bar) }
+        s.minPitch = min(max(minPitch + semitones, 0), 127)
+        s.maxPitch = min(max(maxPitch + semitones, 0), 127)
+        return s
+    }
 }
 
 enum MIDIError: LocalizedError {
@@ -105,6 +136,7 @@ enum MIDIParser {
         var raws: [Raw] = []
         var programChanges: [Int: [(beat: Double, program: Int)]] = [:]   // by channel
         var trackNames: [Int: String] = [:]
+        var timeSignatures: [(beat: Double, numerator: Int, denominator: Int)] = []
 
         for ti in 0..<trackCount {
             var trackOpt: MusicTrack?
@@ -136,6 +168,10 @@ enum MIDIParser {
                         }
                     case kMusicEventType_Meta:
                         let m = data.assumingMemoryBound(to: MIDIMetaEvent.self).pointee
+                        if m.metaEventType == 0x58, m.dataLength >= 2, let off = MemoryLayout<MIDIMetaEvent>.offset(of: \.data) {
+                            let bytes = data.advanced(by: off).assumingMemoryBound(to: UInt8.self)
+                            timeSignatures.append((ts, max(Int(bytes[0]), 1), 1 << min(Int(bytes[1]), 6)))
+                        }
                         if m.metaEventType == 3, m.dataLength > 0, trackNames[Int(ti)] == nil,
                            let off = MemoryLayout<MIDIMetaEvent>.offset(of: \.data) {
                             let bytes = UnsafeBufferPointer(
@@ -146,6 +182,34 @@ enum MIDIParser {
                             if !s.isEmpty { trackNames[Int(ti)] = s }
                         }
                     default: break
+                    }
+                }
+                MusicEventIteratorNextEvent(iter)
+                MusicEventIteratorHasCurrentEvent(iter, &has)
+            }
+        }
+        // CoreMIDI moves tempo and time-signature events of a file into a separate tempo track.
+        var tempoTrackOpt: MusicTrack?
+        MusicSequenceGetTempoTrack(seq, &tempoTrackOpt)
+        var tempoIter: MusicEventIterator?
+        if let tempoTrack = tempoTrackOpt { NewMusicEventIterator(tempoTrack, &tempoIter) }
+        if let iter = tempoIter {
+            defer { DisposeMusicEventIterator(iter) }
+            var has: DarwinBoolean = false
+            MusicEventIteratorHasCurrentEvent(iter, &has)
+            while has.boolValue {
+                var ts: MusicTimeStamp = 0
+                var type: MusicEventType = 0
+                var data: UnsafeRawPointer?
+                var size: UInt32 = 0
+                MusicEventIteratorGetEventInfo(iter, &ts, &type, &data, &size)
+                if let data, type == kMusicEventType_Meta {
+                    let m = data.assumingMemoryBound(to: MIDIMetaEvent.self).pointee
+                    if m.metaEventType == 0x58, m.dataLength >= 2, let off = MemoryLayout<MIDIMetaEvent>.offset(of: \.data) {
+                        let bytes = data.advanced(by: off).assumingMemoryBound(to: UInt8.self)
+                        if !timeSignatures.contains(where: { abs($0.beat - ts) < 1e-6 }) {
+                            timeSignatures.append((ts, max(Int(bytes[0]), 1), 1 << min(Int(bytes[1]), 6)))
+                        }
                     }
                 }
                 MusicEventIteratorNextEvent(iter)
@@ -189,6 +253,24 @@ enum MIDIParser {
         }
         notes.sort { $0.start < $1.start }
 
+        // Beats and measures. A beat is one note of the time signature's lower number (a quarter note in 4/4).
+        var signatures = timeSignatures.sorted { $0.beat < $1.beat }
+        if signatures.first.map({ $0.beat > 1e-6 }) ?? true { signatures.insert((0, 4, 4), at: 0) }
+        let lastBeat = raws.map { $0.beat + $0.beats }.max() ?? 0
+        var grid: [GridLine] = []
+        for (k, sig) in signatures.enumerated() {
+            let end = k + 1 < signatures.count ? signatures[k + 1].beat : lastBeat + 4
+            let length = 4.0 / Double(sig.denominator)
+            var beat = sig.beat, count = 0
+            while beat < end - 1e-6 && grid.count < 30_000 {
+                var seconds = 0.0
+                MusicSequenceGetSecondsForBeats(seq, beat, &seconds)
+                grid.append(GridLine(time: seconds, bar: count % sig.numerator == 0))
+                beat += length
+                count += 1
+            }
+        }
+
         let parts = orderedKeys.enumerated().map { (i, k) in
             Part(track: k.track, channel: k.channel, program: k.program, isDrums: k.channel == 9,
                  trackName: trackNames[k.track], noteCount: counts[i])
@@ -202,7 +284,8 @@ enum MIDIParser {
                     duration: notes.map(\.end).max() ?? 0,
                     minPitch: range.map(\.pitch).min() ?? 60,
                     maxPitch: range.map(\.pitch).max() ?? 60,
-                    maxDuration: notes.map(\.duration).max() ?? 0)
+                    maxDuration: notes.map(\.duration).max() ?? 0,
+                    grid: grid)
     }
 
     /// Builds a clean 120bpm MIDI file with one track per part (notes shifted by the lead-in).

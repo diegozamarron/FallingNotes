@@ -13,14 +13,16 @@ struct ContentView: View {
             }
             .padding(16)
             .background(Color(nsColor: .windowBackgroundColor))
-            Rectangle().fill(Color.primary.opacity(0.1)).frame(width: 1)
-            SettingsView()
-                .frame(width: 372)
+            if model.showSidebar {
+                Rectangle().fill(Color.primary.opacity(0.1)).frame(width: 1)
+                SettingsView()
+                    .frame(width: 372)
+            }
         }
-        .frame(minWidth: 1060, minHeight: 660)
+        .frame(minWidth: model.showSidebar ? 1060 : 640, minHeight: 660)
         .dropDestination(for: URL.self) { urls, _ in
-            guard let url = urls.first else { return false }
-            model.load(url: url)
+            guard let first = urls.first else { return false }
+            if urls.count > 1 { model.exportSeveral(urls) } else { model.load(url: first) }
             return true
         }
         .alert("Something went wrong", isPresented: Binding(
@@ -87,6 +89,7 @@ struct TransportBar: View {
             .buttonStyle(.plain)
             .keyboardShortcut(.space, modifiers: [])
             .disabled(model.song == nil)
+            .help("Play / pause (space). ← → jump 5 seconds (⇧ 1 second), Home and End go to the ends.")
 
             Slider(value: Binding(get: { transport.scrubTime }, set: { model.seek(to: $0) }),
                    in: 0...max(model.total, 0.01))

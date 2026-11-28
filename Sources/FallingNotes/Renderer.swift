@@ -8,8 +8,19 @@ struct Style {
     var fallSeconds: Double = 2.0
     var background: CGColor = CGColor(srgbRed: 0.05, green: 0.06, blue: 0.09, alpha: 1)
     var trackColors: [CGColor] = Palette.defaults
-    var fullKeyboard = true
+    var keyboard: KeyboardRange = .keys88
     var glow = true
+    /// Louder notes are brighter, softer ones dimmer.
+    var velocity = false
+    /// Faint lines at every beat, stronger at every measure.
+    var gridLines = false
+    /// The note's name on each white key.
+    var noteNames = false
+    /// A picture or video behind the notes, dimmed by `backgroundDim` (0...1) towards the background colour.
+    var backgroundMedia: BackgroundMedia?
+    var backgroundDim: CGFloat = 0.55
+    var titleCard: TitleCard?
+    var watermark: Watermark?
     var hidden: Set<Int> = []          // part indices that are not drawn
     var faint: Set<Int> = []           // part indices drawn translucent behind the others
     var faintOpacity: CGFloat = 0.3
@@ -19,6 +30,11 @@ struct Style {
     var mode: VisualMode = .simple
     /// How long a key takes to fade out after its note ends (Polished and Cinematic).
     var keyFade: Double = 0.3
+    /// Where each part stands in the instrument list (0 = top). Where notes overlap, the one nearer the top is drawn
+    /// on top and lights the key. Empty = by start time only (the later note on top).
+    var rank: [Int] = []
+
+    func rank(of part: Int) -> Int { rank.indices.contains(part) ? rank[part] : part }
 
     func color(_ index: Int) -> CGColor {
         trackColors.isEmpty ? Palette.defaults[0] : trackColors[index % trackColors.count]
@@ -93,9 +109,11 @@ struct KeyLayout {
     let whiteWidth: CGFloat
     private let whiteIndex: [Int]  // index = pitch - lo, value = number of white keys before it
 
-    init(song: Song, fullKeyboard: Bool, width: CGFloat) {
+    init(song: Song, keyboard: KeyboardRange, width: CGFloat) {
         var lo = 21, hi = 108
-        if !fullKeyboard {
+        if let span = keyboard.span {
+            (lo, hi) = span
+        } else {
             lo = (song.minPitch / 12) * 12
             hi = (song.maxPitch / 12) * 12 + 11
             // Keep at least 4 octaves so tiny pieces don't look huge.
@@ -229,6 +247,7 @@ enum Op {
     case beginGroup(alpha: CGFloat, clip: CGRect)
     case endGroup
     case legend
+    case picture(Picture)
 }
 
 struct FrameScene {
@@ -244,7 +263,7 @@ func buildScene(size: CGSize, videoTime: Double, song: Song, style: Style) -> Fr
     let scale = min(W, H) / 1080
     var scene = FrameScene(size: size, scale: scale)
 
-    let layout = KeyLayout(song: song, fullKeyboard: style.fullKeyboard, width: W)
+    let layout = KeyLayout(song: song, keyboard: style.keyboard, width: W)
     let kbH = min(H * 0.18, layout.whiteWidth * 5.6)
     let waterH = H - kbH
 
@@ -280,10 +299,20 @@ func buildScene(size: CGSize, videoTime: Double, song: Song, style: Style) -> Fr
     let cinematic = style.mode == .cinematic
     let bgTop = darken(style.background, 0.45)
     let water = CGRect(x: 0, y: 0, width: W, height: waterH)
+    let hasMedia = style.backgroundMedia != nil
+    if let media = style.backgroundMedia {
+        // A picture or video behind everything, dimmed towards the background colour so the notes stay readable.
+        let image = media.frame(at: videoTime)
+        scene.ops.append(.picture(Picture(image: image, dest: CGRect(x: 0, y: 0, width: W, height: H),
+                                          src: coverCrop(of: image, fillingAspect: size))))
+        rect(water, style.background.copy(alpha: style.backgroundDim) ?? style.background)
+    }
     if rich {
         clip = water
-        linear(water, [bgTop, style.background, lighten(style.background, 0.06)],
-               y0: 0, y1: waterH, locs: [0, 0.55, 1])
+        if !hasMedia {
+            linear(water, [bgTop, style.background, lighten(style.background, 0.06)],
+                   y0: 0, y1: waterH, locs: [0, 0.55, 1])
+        }
         if cinematic {
             // A quiet pool of light on the floor, where the keyboard is.
             radial(water, center: CGPoint(x: W / 2, y: waterH), radius: max(W * 0.55, waterH * 0.9),
@@ -303,6 +332,24 @@ func buildScene(size: CGSize, videoTime: Double, song: Song, style: Style) -> Fr
         rect(CGRect(x: layout.keyX(p).x.rounded(), y: 0, width: lineW, height: waterH), octaveColor)
     }
 
+    // Beat and measure lines, snapped to whole pixels like the octave lines.
+    if style.gridLines {
+        clip = water
+        let barColor = CGColor(gray: 1, alpha: rich ? 0.16 : 0.13)
+        let beatColor = CGColor(gray: 1, alpha: rich ? 0.055 : 0.05)
+        var first = 0, end = song.grid.count
+        while first < end {                         // the lines are in time order: find the first one in view
+            let mid = (first + end) / 2
+            if song.grid[mid].time < t - 0.1 { first = mid + 1 } else { end = mid }
+        }
+        for g in song.grid[first...] {
+            if g.time > t + style.fallSeconds { break }
+            let y = (waterH - CGFloat((g.time - t) / style.fallSeconds) * waterH).rounded()
+            rect(CGRect(x: 0, y: y - (g.bar ? lineW : 0), width: W, height: lineW), g.bar ? barColor : beatColor)
+        }
+        clip = nil
+    }
+
     // Falling notes.
     var activeColor = [CGColor?](repeating: nil, count: 128)
     var lit = [CGFloat](repeating: 0, count: 128)   // 1 while a key sounds, then fades out after it is released
@@ -313,6 +360,22 @@ func buildScene(size: CGSize, videoTime: Double, song: Song, style: Style) -> Fr
     let gap = max(1.5, 2.5 * scale)
     let strokeColors = style.trackColors.map { darken($0, 0.35) }
     let strokeW = max(1, 1.2 * scale)
+    /// A note's colour: its instrument's, dimmer when it is played softly (if that is switched on).
+    func colorOf(_ n: Note) -> CGColor {
+        let base = style.color(n.part)
+        return style.velocity ? darken(base, (1 - CGFloat(min(max(n.velocity, 1), 127)) / 127) * 0.6) : base
+    }
+    // Where instruments overlap, the one nearer the top of the list is drawn on top (and lights the key), so the notes
+    // in view are drawn from the bottom of the list upwards; each instrument's own notes stay in start order.
+    var lastIndex = firstIndex
+    while lastIndex < notes.count, notes[lastIndex].start <= t + style.fallSeconds { lastIndex += 1 }
+    var drawOrder = Array(firstIndex..<lastIndex)
+    if !style.rank.isEmpty {
+        drawOrder.sort { a, b in
+            let (ra, rb) = (style.rank(of: notes[a].part), style.rank(of: notes[b].part))
+            return ra != rb ? ra > rb : a < b
+        }
+    }
     // Two passes: faint background parts first (translucent, no glow, don't light keys), then the main parts on top.
     for pass in 0..<2 {
     if pass == 0 && style.faint.isEmpty { continue }
@@ -321,15 +384,13 @@ func buildScene(size: CGSize, videoTime: Double, song: Song, style: Style) -> Fr
         // notes don't stack up and look brighter than the rest.
         scene.ops.append(.beginGroup(alpha: style.faintOpacity, clip: water))
     }
-    var i = firstIndex
-    while i < notes.count, notes[i].start <= t + style.fallSeconds {
-        let n = notes[i]
-        i += 1
+    for index in drawOrder {
+        let n = notes[index]
         if release > 0, pass == 1, n.end < t, n.end >= t - release, layout.contains(n.pitch),
            !style.hidden.contains(n.part), !style.faint.contains(n.part) {
             // Just released: the key fades out instead of switching off.
             let amount = 1 - CGFloat((t - n.end) / release)
-            if amount > lit[n.pitch] { lit[n.pitch] = amount; activeColor[n.pitch] = lighten(style.color(n.part), 0.25) }
+            if amount > lit[n.pitch] { lit[n.pitch] = amount; activeColor[n.pitch] = lighten(colorOf(n), 0.25) }
             continue
         }
         guard n.end >= t, layout.contains(n.pitch), !style.hidden.contains(n.part),
@@ -343,7 +404,7 @@ func buildScene(size: CGSize, videoTime: Double, song: Song, style: Style) -> Fr
         let yTop = waterH - CGFloat((n.end - t) / style.fallSeconds) * waterH + gap / 2
         let r = CGRect(x: x, y: yTop, width: w, height: max(yBottom - yTop, 4 * scale))
         let active = !isFaint && n.start <= t && t < n.end
-        let base = style.color(n.part)
+        let base = colorOf(n)
         let color = active ? lighten(base, 0.25) : base
         if active { activeColor[n.pitch] = color; lit[n.pitch] = 1 }
 
@@ -489,6 +550,21 @@ func buildScene(size: CGSize, videoTime: Double, song: Song, style: Style) -> Fr
             rrect(r, blackRadius, c ?? CGColor(gray: 0.09, alpha: 1))
         }
     }
+    if style.noteNames {
+        let names = ["C", "", "D", "", "E", "F", "", "G", "", "A", "", "B"]
+        let fontSize = min(layout.whiteWidth * 0.4, kbH * 0.15)
+        if fontSize >= 6 {
+            for p in layout.lo...layout.hi where !isBlack(p) {
+                let label = p % 12 == 0 ? "C\(p / 12 - 1)" : names[p % 12]
+                guard let image = TextImage.make(label, size: fontSize, color: gray(0.28), shadow: false) else { continue }
+                let k = layout.keyX(p)
+                let w = CGFloat(image.width), h = CGFloat(image.height)
+                scene.ops.append(.picture(Picture(image: image, dest: CGRect(x: (k.x + (k.w - w) / 2).rounded(),
+                                                                             y: (whiteTop + kbH - h - kbH * 0.03).rounded(),
+                                                                             width: w, height: h))))
+            }
+        }
+    }
     // Red felt strip along the top of the keys.
     let felt = CGRect(x: 0, y: whiteTop - 3 * scale, width: W, height: 3 * scale)
     if rich {
@@ -498,6 +574,46 @@ func buildScene(size: CGSize, videoTime: Double, song: Song, style: Style) -> Fr
         rect(felt, CGColor(srgbRed: 0.72, green: 0.1, blue: 0.14, alpha: 1))
     }
     if !style.legend.isEmpty { scene.ops.append(.legend) }
+
+    if let card = style.titleCard, case let opacity = card.opacity(at: videoTime), opacity > 0.001 {
+        var y = waterH * 0.34
+        if let image = TextImage.make(card.title, size: 72 * scale, maxWidth: W * 0.84) {
+            let w = CGFloat(image.width), h = CGFloat(image.height)
+            scene.ops.append(.picture(Picture(image: image, dest: CGRect(x: ((W - w) / 2).rounded(), y: (y - h / 2).rounded(), width: w, height: h),
+                                              alpha: CGFloat(opacity))))
+            y += h * 0.62
+        }
+        if let image = TextImage.make(card.subtitle, size: 34 * scale, color: gray(1, 0.85), maxWidth: W * 0.8) {
+            let w = CGFloat(image.width), h = CGFloat(image.height)
+            scene.ops.append(.picture(Picture(image: image, dest: CGRect(x: ((W - w) / 2).rounded(), y: (y - h / 2).rounded(), width: w, height: h),
+                                              alpha: CGFloat(opacity))))
+        }
+    }
+    if let mark = style.watermark {
+        let margin = 26 * scale, gap = 12 * scale
+        let text = TextImage.make(mark.text, size: 26 * scale, color: gray(1, 0.95), maxWidth: W * 0.4)
+        var logoSize = CGSize.zero
+        if let logo = mark.logo {
+            let h = min(70 * scale, waterH * 0.2)
+            logoSize = CGSize(width: min(CGFloat(logo.width) / CGFloat(logo.height) * h, W * 0.25), height: h)
+        }
+        let textW = text.map { CGFloat($0.width) } ?? 0, textH = text.map { CGFloat($0.height) } ?? 0
+        let total = logoSize.width + (logoSize.width > 0 && textW > 0 ? gap : 0) + textW
+        let rowH = max(logoSize.height, textH)
+        let right = mark.corner == .topRight || mark.corner == .bottomRight
+        let x0 = right ? W - margin - total : margin
+        let y0 = (mark.corner == .topLeft || mark.corner == .topRight) ? margin : waterH - margin - rowH
+        var x = x0
+        if let logo = mark.logo, logoSize.width > 0 {
+            scene.ops.append(.picture(Picture(image: logo, dest: CGRect(x: x.rounded(), y: (y0 + (rowH - logoSize.height) / 2).rounded(),
+                                                                        width: logoSize.width, height: logoSize.height), alpha: 0.85)))
+            x += logoSize.width + gap
+        }
+        if let text {
+            scene.ops.append(.picture(Picture(image: text, dest: CGRect(x: x.rounded(), y: (y0 + (rowH - textH) / 2).rounded(),
+                                                                        width: textW, height: textH), alpha: 0.85)))
+        }
+    }
     return scene
 }
 
@@ -542,6 +658,17 @@ func replay(_ scene: FrameScene, in ctx: CGContext, style: Style) {
         case .legend:
             apply(nil, false)
             drawLegend(ctx, size: scene.size, scale: scene.scale, style: style)
+        case .picture(let p):
+            apply(nil, false)
+            ctx.saveGState()
+            ctx.setAlpha(p.alpha)
+            ctx.interpolationQuality = .high
+            // The context's origin is the top left, so the image has to be flipped back upright.
+            ctx.translateBy(x: p.dest.minX, y: p.dest.maxY)
+            ctx.scaleBy(x: 1, y: -1)
+            let shown = p.src.flatMap { p.image.cropping(to: $0) } ?? p.image
+            ctx.draw(shown, in: CGRect(x: 0, y: 0, width: p.dest.width, height: p.dest.height))
+            ctx.restoreGState()
         case .draw(let d):
             apply(d.clip, d.additive)
             switch d.kind {

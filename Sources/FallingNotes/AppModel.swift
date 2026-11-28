@@ -38,7 +38,8 @@ enum PartLook: String, CaseIterable, Identifiable {
 struct PartState {
     var program: Int
     var look: PartLook
-    var audible: Bool
+    var audible: Bool          // false = muted
+    var solo = false           // while any instrument is soloed, only the soloed ones are heard
     var volume: Double = 1     // 0...1.5
     var color: Color
     var title = ""             // what the key calls this instrument; empty = the instrument's own name
@@ -64,28 +65,70 @@ struct ExportJob: Identifiable, @unchecked Sendable {
 
 @MainActor
 final class AppModel: ObservableObject {
+    /// The song as shown and played: the file's song with transpose and speed applied.
     @Published var song: Song?
-    @Published var parts: [PartState] = []
+    @Published var parts: [PartState] = [] {
+        didSet { noteInstrumentChange(before: InstrumentSnapshot(parts: oldValue, groups: groups, order: order)) }
+    }
+    /// The order instruments are listed in (a permutation of the part indices). The key in the video follows it.
+    @Published var order: [Int] = [] {
+        didSet { noteInstrumentChange(before: InstrumentSnapshot(parts: parts, groups: groups, order: oldValue)) }
+    }
     @Published var soundFont: URL?
     @Published var errorMessage: String?
 
     // Organising instruments (see Groups.swift)
-    @Published var groups: [PartGroup] = []
+    @Published var groups: [PartGroup] = [] {
+        didSet { noteInstrumentChange(before: InstrumentSnapshot(parts: parts, groups: oldValue, order: order)) }
+    }
     @Published var selection: Set<Int> = []
 
     // Look
     @Published var background = Color(red: 0.05, green: 0.06, blue: 0.09)
     @Published var fallSeconds = 2.0
-    @Published var fullKeyboard = true
+    @Published var keyboard: KeyboardRange = .keys88
     @Published var glow = true
     @Published var visualMode: VisualMode = .simple
     @Published var keyFade = 0.3
     @Published var faintOpacity = 0.3
     @Published var showKey = false
     @Published var keyCorner: LegendCorner = .topLeft
+    @Published var velocityBrightness = false
+    @Published var measureLines = false
+    @Published var noteNames = false
+    // A picture or video behind the notes
+    @Published var backgroundMedia: BackgroundMedia?
+    @Published var backgroundDim = 0.55
+    @Published var loadingBackground = false
+    // A title at the start, and a mark that stays in a corner
+    @Published var showTitleCard = false
+    @Published var cardTitle = ""              // remembered for each song
+    @Published var cardSubtitle = ""
+    @Published var cardSeconds = 5.0
+    @Published var showWatermark = false
+    @Published var watermarkText = ""
+    @Published var watermarkLogo: CGImage?
+    @Published var watermarkLogoID = ""        // the logo file's path, to tell logos apart
+    @Published var watermarkCorner: ScreenCorner = .topRight
+    // The sound as a whole
+    @Published var masterVolume = 1.0 { didSet { player?.setMaster(Float(masterVolume)) } }
+    @Published var fadeIn = 0.0
+    @Published var fadeOut = 0.0
+    @Published var presetNames: [String] = []
 
     // The user's own recording instead of the synthesised instruments
     @Published var customAudio: CustomAudio?
+
+    // Changes to the song itself (not available with your own recording, which can't follow them)
+    @Published var transpose = 0       // semitones
+    @Published var tempo = 1.0         // 1 = as written, 2 = twice as fast
+
+    /// Seconds of stillness after the last note.
+    @Published var tailSeconds = Song.defaultTail { didSet { song?.tail = tailSeconds } }
+
+    // Open Recent
+    @Published var recentFiles: [URL] = []
+    @Published var showSidebar = true
 
     // Export
     @Published var resolution: Resolution = .p1080
@@ -95,6 +138,7 @@ final class AppModel: ObservableObject {
     /// Where the video is encoded: on the CPU (best quality) or with the hardware encoder.
     @Published var encodingMode: EncodingMode = .cpu
     @Published var cacheBytes: Int64 = 0
+    @Published var exportingAudio = false
     @Published var exportProgress: Double?
     @Published var exportStart: Date?          // when the export began (includes preparing the audio)
     @Published var exportVideoStart: Date?     // when the first video frames were done; used for the time estimate
@@ -102,9 +146,15 @@ final class AppModel: ObservableObject {
     @Published var currentJob: ExportJob?          // the export in progress
     @Published var lastExport: URL?
     @Published var lastExportSummary: String?
+    /// The part of the timeline to export (nil = from the start / to the end).
+    @Published var rangeIn: Double?
+    @Published var rangeOut: Double?
 
     var exportOptions: ExportOptions {
-        ExportOptions(resolution: resolution, fps: fps, codec: codec, includeAudio: includeAudio)
+        var o = ExportOptions(resolution: resolution, fps: fps, codec: codec, includeAudio: includeAudio)
+        o.from = rangeIn ?? 0
+        o.to = rangeOut
+        return o
     }
 
     // Transport. Kept in its own object so the 30 Hz position updates only redraw the preview and the
@@ -120,18 +170,40 @@ final class AppModel: ObservableObject {
         set { transport.scrubTime = newValue }
     }
 
-    private var player: AudioPlayer?
+    var player: AudioPlayer?
+    var source: Song?
+    /// Undo for instrument edits goes through the window's undo manager, so Edit ▸ Undo and ⌘Z work as everywhere else.
+    var undoManager: UndoManager? {
+        guard !isScratch, let app = NSApp else { return nil }      // nil without a window (headless tests)
+        return (app.mainWindow ?? app.windows.first(where: { $0.isVisible && $0.canBecomeMain }))?.undoManager
+    }
+    var loading = false                // a song is being set up: that isn't an edit
+    var restoringInstruments = false   // an undo is being applied: that isn't an edit either
+    var lastInstrumentEdit = Date.distantPast
     private var exportActivity: NSObjectProtocol?      // keeps the Mac awake while exporting
     private var completedInRun = 0                     // videos finished since the queue last started
     private var settingsSaver: AnyCancellable?
 
-    init() {
+    /// A scratch model only prepares a song for export (batch export): no sound engine, no undo, nothing remembered.
+    let isScratch: Bool
+    var launchedWithFile = false       // the app was started to open a particular file
+    var backgroundRequest = 0          // identifies the latest background load, so an older, slower one can't win
+
+    init(scratch: Bool = false) {
+        isScratch = scratch
+        if scratch { return }
         loadSettings()
+        recentFiles = (UserDefaults.standard.stringArray(forKey: Self.recentsKey) ?? [])
+            .map { URL(fileURLWithPath: $0) }.filter { FileManager.default.fileExists(atPath: $0.path) }
         SegmentCache.removeAbandonedWorkFolders()
         // Remember the look and export choices between launches (saved a moment after the last change).
         settingsSaver = objectWillChange
             .debounce(for: .seconds(1), scheduler: RunLoop.main)
             .sink { [weak self] _ in self?.saveSettings() }
+        // Anything changed in the last second still gets saved when the app quits.
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.saveSettings() }
+        }
     }
     private var ticker: Timer?
     private var exportTask: Task<Void, Never>?
@@ -141,7 +213,18 @@ final class AppModel: ObservableObject {
         s.fallSeconds = fallSeconds
         s.background = NSColor(background).usingColorSpace(.sRGB)?.cgColor ?? s.background
         s.trackColors = parts.map { NSColor($0.color).usingColorSpace(.sRGB)?.cgColor ?? Palette.defaults[0] }
-        s.fullKeyboard = fullKeyboard
+        s.keyboard = keyboard
+        s.velocity = velocityBrightness
+        s.gridLines = measureLines
+        s.noteNames = noteNames
+        s.backgroundMedia = backgroundMedia
+        s.backgroundDim = CGFloat(backgroundDim)
+        if showTitleCard, !cardTitle.isEmpty || !cardSubtitle.isEmpty {
+            s.titleCard = TitleCard(title: cardTitle, subtitle: cardSubtitle, seconds: cardSeconds)
+        }
+        if showWatermark, !watermarkText.isEmpty || watermarkLogo != nil {
+            s.watermark = Watermark(text: watermarkText, logo: watermarkLogo, logoID: watermarkLogoID, corner: watermarkCorner)
+        }
         s.glow = glow
         s.mode = visualMode
         s.keyFade = keyFade
@@ -149,6 +232,8 @@ final class AppModel: ObservableObject {
         s.faint = Set(parts.indices.filter { parts[$0].look == .faint })
         s.faintOpacity = CGFloat(faintOpacity)
         s.legendCorner = keyCorner
+        let listed = displayOrder
+        s.rank = parts.indices.map { listed.firstIndex(of: $0) ?? $0 }
         if showKey { s.legend = legendEntries() }
         return s
     }
@@ -164,7 +249,7 @@ final class AppModel: ObservableObject {
     /// One line per visible instrument; instruments with the same title and colour share a line.
     private func legendEntries() -> [LegendEntry] {
         var entries: [LegendEntry] = []
-        for i in parts.indices where parts[i].look != .hidden {
+        for i in displayOrder where parts[i].look != .hidden {
             let color = NSColor(parts[i].color).usingColorSpace(.sRGB)?.cgColor ?? Palette.defaults[0]
             let entry = LegendEntry(title: displayName(i), color: color, faint: parts[i].look == .faint)
             if !entries.contains(entry) { entries.append(entry) }
@@ -173,8 +258,9 @@ final class AppModel: ObservableObject {
     }
 
     var audioSettings: AudioSettings {
-        AudioSettings(soundFont: soundFont, programs: parts.map(\.program), audible: parts.map(\.audible),
-                      volumes: parts.map { Float($0.volume) }, custom: customAudio)
+        AudioSettings(soundFont: soundFont, programs: parts.map(\.program), audible: parts.indices.map(effectiveAudible),
+                      volumes: parts.map { Float($0.volume) }, custom: customAudio,
+                      master: Float(masterVolume), fadeIn: fadeIn, fadeOut: fadeOut)
     }
 
     var total: Double { song?.totalDuration ?? 0 }
@@ -194,36 +280,78 @@ final class AppModel: ObservableObject {
         if panel.runModal() == .OK, let url = panel.url { load(url: url) }
     }
 
-    func load(url: URL) {
+    func load(url: URL, remember: Bool = true) {
         do {
-            let s = try MIDIParser.load(url: url)
+            let file = try MIDIParser.load(url: url)
             pause()
-            let newParts = s.parts.enumerated().map { (i, p) in
+            if !isScratch { saveSongSettings() }       // what was changed in the last second must not be lost
+            let saved = loadSongSettings(for: url, partCount: file.parts.count)
+            var newParts = file.parts.enumerated().map { (i, p) in
                 PartState(program: p.program,
                           look: p.isDrums ? .hidden : .shown,   // drums have no sensible place on a keyboard
                           audible: true,
                           color: Color(cgColor: Palette.defaults[i % Palette.defaults.count]))
             }
-            customAudio = nil   // a recording belongs to one song
-            let settings = AudioSettings(soundFont: soundFont, programs: newParts.map(\.program),
-                                         audible: newParts.map(\.audible))
-            let p: AudioPlayer
-            do { p = try AudioPlayer(song: s, settings: settings) }
-            catch {
-                // A custom soundfont that can't be loaded shouldn't block opening a song.
-                soundFont = nil
-                var fallback = settings
-                fallback.soundFont = nil
-                p = try AudioPlayer(song: s, settings: fallback)
-                errorMessage = "The soundfont couldn't be loaded, so the built-in sounds are being used."
+            if let saved {
+                for (i, p) in saved.parts.enumerated() {
+                    newParts[i].program = p.program
+                    newParts[i].look = PartLook(rawValue: p.look) ?? newParts[i].look
+                    newParts[i].audible = p.audible
+                    newParts[i].volume = min(max(p.volume, 0), 1.5)
+                    newParts[i].title = p.title
+                    if p.color.count == 3 { newParts[i].color = Color(.sRGB, red: p.color[0], green: p.color[1], blue: p.color[2]) }
+                }
             }
-            player = p
+            let ownAudio = saved?.audioPath.map { CustomAudio(url: URL(fileURLWithPath: $0), offset: saved?.audioOffset ?? 0) }
+                .flatMap { FileManager.default.fileExists(atPath: $0.url.path) ? $0 : nil }
+            let newTranspose = ownAudio == nil ? min(max(saved?.transpose ?? 0, -24), 24) : 0
+            let newTempo = ownAudio == nil ? min(max(saved?.tempo ?? 1, 0.25), 4) : 1
+            var shown = file.adjusted(transpose: newTranspose, tempo: newTempo)
+            shown.tail = tailSeconds
+
+            let settings = AudioSettings(soundFont: soundFont, programs: newParts.map(\.program),
+                                         audible: newParts.map(\.audible), volumes: newParts.map { Float($0.volume) },
+                                         master: Float(masterVolume))
+            customAudio = nil   // a recording belongs to one song
+            if isScratch {
+                customAudio = ownAudio                  // nothing is played; the export reads the settings
+            } else {
+                let p: AudioPlayer
+                do { p = try AudioPlayer(song: shown, settings: settings) }
+                catch {
+                    // A custom soundfont that can't be loaded shouldn't block opening a song.
+                    soundFont = nil
+                    var fallback = settings
+                    fallback.soundFont = nil
+                    p = try AudioPlayer(song: shown, settings: fallback)
+                    errorMessage = "The soundfont couldn't be loaded, so the built-in sounds are being used."
+                }
+                player = p
+                if let ownAudio, (try? p.setCustomAudio(ownAudio)) != nil { customAudio = ownAudio }
+            }
+            loading = true
             parts = newParts
-            groups = []
+            order = saved?.order.flatMap { Set($0) == Set(newParts.indices) && $0.count == newParts.count ? $0 : nil }
+                ?? Array(newParts.indices)
+            groups = (saved?.groups ?? []).map { g in
+                var group = PartGroup(name: g.name, members: g.members.filter { newParts.indices.contains($0) })
+                group.collapsed = g.collapsed
+                return group
+            }.filter { !$0.members.isEmpty }
+            loading = false
+            undoManager?.removeAllActions()
             selection = []
-            song = s
+            source = file
+            transpose = newTranspose
+            tempo = newTempo
+            song = shown
+            rangeIn = nil
+            rangeOut = nil
             refreshCacheSize()
             scrubTime = 0
+            cardTitle = saved?.cardTitle ?? url.deletingPathExtension().lastPathComponent
+            cardSubtitle = saved?.cardSubtitle ?? ""
+            if remember && !isScratch { rememberRecent(url) }
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -245,7 +373,22 @@ final class AppModel: ObservableObject {
     func setAudible(_ i: Int, _ on: Bool) {
         guard parts.indices.contains(i) else { return }
         parts[i].audible = on
-        player?.setAudible(i, on)
+        refreshAudibility()
+    }
+
+    func setSolo(_ i: Int, _ on: Bool) {
+        guard parts.indices.contains(i) else { return }
+        parts[i].solo = on
+        refreshAudibility()
+    }
+
+    var anySolo: Bool { parts.contains { $0.solo } }
+
+    /// What is actually heard: with any instrument soloed, only the soloed ones; otherwise the ones not muted.
+    func effectiveAudible(_ i: Int) -> Bool { anySolo ? parts[i].solo : parts[i].audible }
+
+    private func refreshAudibility() {
+        for i in parts.indices { player?.setAudible(i, effectiveAudible(i)) }
     }
 
     func setProgram(_ i: Int, _ program: Int) {
@@ -274,6 +417,7 @@ final class AppModel: ObservableObject {
     }
 
     func setCustomAudio(_ audio: CustomAudio?) {
+        if audio != nil, transpose != 0 || tempo != 1 { changeSong(transpose: 0, tempo: 1) }   // a recording can't follow them
         do {
             try player?.setCustomAudio(audio)
             customAudio = audio
@@ -355,42 +499,20 @@ final class AppModel: ObservableObject {
 
     // MARK: Remembered settings
 
-    private struct SavedSettings: Codable {
-        var visualMode: String, resolution: String, codec: String, encodingMode: String
-        var fps: Int
-        var keyFade: Double, fallSeconds: Double, faintOpacity: Double
-        var fullKeyboard: Bool, glow: Bool, includeAudio: Bool, showKey: Bool
-        var keyCorner: String
-        var background: [Double]
-    }
+    static let settingsKey = "savedSettings.v1"
+    static let recentsKey = "recentFiles.v1"
 
-    private static let settingsKey = "savedSettings.v1"
-
-    private func saveSettings() {
-        let c = NSColor(background).usingColorSpace(.sRGB) ?? NSColor.black
-        let saved = SavedSettings(visualMode: visualMode.rawValue, resolution: resolution.rawValue, codec: codec.rawValue,
-                                  encodingMode: encodingMode.rawValue, fps: fps, keyFade: keyFade, fallSeconds: fallSeconds,
-                                  faintOpacity: faintOpacity, fullKeyboard: fullKeyboard, glow: glow,
-                                  includeAudio: includeAudio, showKey: showKey, keyCorner: keyCorner.rawValue,
-                                  background: [Double(c.redComponent), Double(c.greenComponent), Double(c.blueComponent)])
-        guard let data = try? JSONEncoder().encode(saved), data != UserDefaults.standard.data(forKey: Self.settingsKey) else { return }
+    func saveSettings() {
+        saveSongSettings()
+        guard let data = try? JSONEncoder().encode(currentLook), data != UserDefaults.standard.data(forKey: Self.settingsKey) else { return }
         UserDefaults.standard.set(data, forKey: Self.settingsKey)
     }
 
     private func loadSettings() {
+        presetNames = Self.storedPresets().keys.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
         guard let data = UserDefaults.standard.data(forKey: Self.settingsKey),
-              let s = try? JSONDecoder().decode(SavedSettings.self, from: data) else { return }
-        visualMode = VisualMode(rawValue: s.visualMode) ?? visualMode
-        resolution = Resolution(rawValue: s.resolution) ?? resolution
-        codec = VideoCodec(rawValue: s.codec) ?? codec
-        encodingMode = EncodingMode(rawValue: s.encodingMode) ?? encodingMode
-        keyCorner = LegendCorner(rawValue: s.keyCorner) ?? keyCorner
-        fps = s.fps == 60 ? 60 : 30
-        keyFade = min(max(s.keyFade, 0), 1.5)
-        fallSeconds = min(max(s.fallSeconds, 0.5), 10)
-        faintOpacity = min(max(s.faintOpacity, 0), 1)
-        fullKeyboard = s.fullKeyboard; glow = s.glow; includeAudio = s.includeAudio; showKey = s.showKey
-        if s.background.count == 3 { background = Color(.sRGB, red: s.background[0], green: s.background[1], blue: s.background[2]) }
+              let s = try? JSONDecoder().decode(LookSettings.self, from: data) else { return }
+        apply(s)
     }
 
     // MARK: Export
@@ -412,9 +534,19 @@ final class AppModel: ObservableObject {
             guard panel.runModal() == .OK, let chosen = panel.url else { return }
             url = chosen
         }
+        guard let job = makeJob(to: url) else { return }
+        enqueue(job)
+    }
+
+    /// Everything an export needs, as things are now.
+    func makeJob(to url: URL) -> ExportJob? {
+        guard let song else { return nil }
         let options = exportOptions
-        let job = ExportJob(name: url.lastPathComponent, song: song, style: style, audio: audioSettings, options: options,
-                            config: SegmentedExporter.plan(codec: options.codec, mode: encodingMode), url: url)
+        return ExportJob(name: url.lastPathComponent, song: song, style: style, audio: audioSettings, options: options,
+                         config: SegmentedExporter.plan(codec: options.codec, mode: encodingMode), url: url)
+    }
+
+    func enqueue(_ job: ExportJob) {
         exportQueue.append(job)
         if exportProgress == nil { runNextJob() }
     }
@@ -500,7 +632,7 @@ final class AppModel: ObservableObject {
         let options = exportOptions
         let (w, h) = options.resolution.size
         let mode = SegmentedExporter.mode(for: SegmentedExporter.plan(codec: options.codec, mode: encodingMode))
-        return Double(options.frameCount(duration: song.totalDuration)) * Double(w * h) / 1e6 / throughput(for: mode)
+        return Double(options.frameCount(of: song)) * Double(w * h) / 1e6 / throughput(for: mode)
     }
 
     func refreshCacheSize() { cacheBytes = SegmentCache.sizeOnDisk }

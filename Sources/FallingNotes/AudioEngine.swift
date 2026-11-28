@@ -11,6 +11,9 @@ struct AudioSettings {
     var audible: [Bool]            // per part
     var volumes: [Float] = []      // per part, 1 = normal, up to 1.5; missing entries mean 1
     var custom: CustomAudio?       // the user's own recording, used instead of the synthesised instruments
+    var master: Float = 1          // the whole mix, 0...1.5
+    var fadeIn = 0.0               // seconds, applied to the exported audio
+    var fadeOut = 0.0
 
     static func defaults(for song: Song) -> AudioSettings {
         AudioSettings(soundFont: nil, programs: song.parts.map(\.program),
@@ -57,6 +60,7 @@ final class AudioPlayer {
         self.volumes = (0..<song.parts.count).map { $0 < settings.volumes.count ? settings.volumes[$0] : 1 }
         self.soundFont = settings.soundFont
         self.audible = settings.audible
+        engine.mainMixerNode.outputVolume = settings.master
 
         try sequencer.load(from: MIDIParser.playbackData(for: song), options: [])
         // Depending on the OS, `tracks` may or may not include the tempo track; the part tracks come last.
@@ -80,8 +84,6 @@ final class AudioPlayer {
     private var customOffset = 0.0
     private var playing = false
     private var audible: [Bool] = []
-
-    var hasCustomAudio: Bool { customFile != nil }
 
     func setCustomAudio(_ custom: CustomAudio?) throws {
         customNode.stop()
@@ -183,6 +185,8 @@ final class AudioPlayer {
         }
     }
 
+    func setMaster(_ volume: Float) { engine.mainMixerNode.outputVolume = volume }
+
     func setAudible(_ part: Int, _ on: Bool) {
         if part < audible.count { audible[part] = on }
         applyMutes()
@@ -216,16 +220,75 @@ final class AudioPlayer {
     }
 
     /// Writes the audio for an export: the user's recording if there is one, otherwise the synthesised song.
-    static func renderAudio(song: Song, settings: AudioSettings, to url: URL, duration: Double) throws {
+    /// `from` is where the exported part starts on the timeline (0 = the whole song).
+    static func renderAudio(song: Song, settings: AudioSettings, to url: URL, from: Double = 0, duration: Double) throws {
         if let custom = settings.custom {
-            try renderCustom(custom, to: url, duration: duration)
+            try renderCustom(custom, to: url, from: from, duration: duration)
         } else {
-            try AudioPlayer(song: song, settings: settings).renderOffline(to: url, duration: duration)
+            var plain = settings
+            plain.master = 1       // applied below, to the recording and the synthesised sound alike
+            try AudioPlayer(song: song, settings: plain).renderOffline(to: url, from: from, duration: duration)
+        }
+        try applyGain(to: url, gain: settings.master, fadeIn: settings.fadeIn, fadeOut: settings.fadeOut)
+    }
+
+    /// Scales the whole file and fades its start and end (straight lines from and to silence).
+    static func applyGain(to url: URL, gain: Float, fadeIn: Double, fadeOut: Double) throws {
+        guard gain != 1 || fadeIn > 0 || fadeOut > 0 else { return }
+        let src = try AVAudioFile(forReading: url)
+        let temporary = url.deletingLastPathComponent().appendingPathComponent("shaped-\(UUID().uuidString).caf")
+        let out = try AVAudioFile(forWriting: temporary, settings: src.fileFormat.settings)
+        let sampleRate = src.processingFormat.sampleRate, total = src.length
+        let inFrames = AVAudioFramePosition(fadeIn * sampleRate), outFrames = AVAudioFramePosition(fadeOut * sampleRate)
+        let buffer = AVAudioPCMBuffer(pcmFormat: src.processingFormat, frameCapacity: 8192)!
+        var position: AVAudioFramePosition = 0
+        while position < total {
+            try src.read(into: buffer, frameCount: 8192)
+            let n = Int(buffer.frameLength)
+            if n == 0 { break }
+            for channel in 0..<Int(buffer.format.channelCount) {
+                let samples = buffer.floatChannelData![channel]
+                for i in 0..<n {
+                    let frame = position + AVAudioFramePosition(i)
+                    var g = gain
+                    if inFrames > 0 && frame < inFrames { g *= Float(frame) / Float(inFrames) }
+                    if outFrames > 0 && frame > total - outFrames { g *= Float(total - frame) / Float(outFrames) }
+                    samples[i] *= g
+                }
+            }
+            try out.write(from: buffer)
+            position += AVAudioFramePosition(n)
+        }
+        try FileManager.default.removeItem(at: url)
+        try FileManager.default.moveItem(at: temporary, to: url)
+    }
+
+    /// Saves just the sound, as AAC in an .m4a file or as 16-bit .wav (chosen by the file's extension).
+    static func exportMix(song: Song, settings: AudioSettings, to url: URL, from: Double, duration: Double) async throws {
+        let caf = FileManager.default.temporaryDirectory.appendingPathComponent("fallingnotes-audio-\(UUID().uuidString).caf")
+        defer { try? FileManager.default.removeItem(at: caf) }
+        try renderAudio(song: song, settings: settings, to: caf, from: from, duration: duration)
+        try? FileManager.default.removeItem(at: url)
+        if url.pathExtension.lowercased() == "wav" {
+            let src = try AVAudioFile(forReading: caf)
+            let out = try AVAudioFile(forWriting: url, settings: [
+                AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: src.processingFormat.sampleRate,
+                AVNumberOfChannelsKey: 2, AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false,
+                AVLinearPCMIsBigEndianKey: false, AVLinearPCMIsNonInterleaved: false,
+            ])
+            let buffer = AVAudioPCMBuffer(pcmFormat: src.processingFormat, frameCapacity: 16384)!
+            while src.framePosition < src.length {
+                try src.read(into: buffer, frameCount: 16384)
+                if buffer.frameLength == 0 { break }
+                try out.write(from: buffer)
+            }
+        } else {
+            _ = try await SegmentedExporter.encodeAudio(caf, to: url)
         }
     }
 
     /// Places the recording on the video timeline (silence for the lead-in, then the audio), cut to `duration`.
-    static func renderCustom(_ custom: CustomAudio, to url: URL, duration: Double, sampleRate: Double = 44100) throws {
+    static func renderCustom(_ custom: CustomAudio, to url: URL, from: Double = 0, duration: Double, sampleRate: Double = 44100) throws {
         let src = try AVAudioFile(forReading: custom.url)
         let outFormat = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2)!
         guard let converter = AVAudioConverter(from: src.processingFormat, to: outFormat) else {
@@ -249,7 +312,7 @@ final class AudioPlayer {
             }
         }
 
-        let lead = AVAudioFramePosition((Song.leadIn + custom.offset) * sampleRate)
+        let lead = AVAudioFramePosition((Song.leadIn + custom.offset - from) * sampleRate)
         if lead >= 0 {
             try writeSilence(lead)
         } else {   // the recording starts before the video does: skip its first part
@@ -285,7 +348,7 @@ final class AudioPlayer {
     }
 
     /// Renders the whole timeline to a CAF file faster than real time.
-    func renderOffline(to url: URL, duration: Double, sampleRate: Double = 44100) throws {
+    func renderOffline(to url: URL, from: Double = 0, duration: Double, sampleRate: Double = 44100) throws {
         engine.stop()
         let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2)!
         try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 4096)
@@ -293,7 +356,12 @@ final class AudioPlayer {
         // built-in test tone (every instrument became the same beep). Load them again now.
         try loadAllInstruments()
         try engine.start()
-        sequencer.currentPositionInSeconds = 0
+        // Notes that began before `from` and are still held must sound too: start early enough to catch the
+        // longest of them (at most a minute and a half earlier), render that lead-in, and leave it out of the file.
+        let held = song.notes.filter { $0.start + Song.leadIn < from && $0.end + Song.leadIn > from }
+        let begin = max(0, min(held.map { $0.start + Song.leadIn }.min() ?? from, from), from - 90)
+        let skip = AVAudioFramePosition((from - begin) * sampleRate)
+        sequencer.currentPositionInSeconds = begin
         sequencer.prepareToPlay()
         try sequencer.start()
 
@@ -301,12 +369,23 @@ final class AudioPlayer {
                                       frameCapacity: engine.manualRenderingMaximumFrameCount)!
         try? FileManager.default.removeItem(at: url)
         let file = try AVAudioFile(forWriting: url, settings: format.settings)
-        let total = AVAudioFramePosition(duration * sampleRate)
+        let total = skip + AVAudioFramePosition(duration * sampleRate)
         while engine.manualRenderingSampleTime < total {
-            let remaining = AVAudioFrameCount(total - engine.manualRenderingSampleTime)
+            let before = engine.manualRenderingSampleTime
+            let remaining = AVAudioFrameCount(total - before)
             let status = try engine.renderOffline(min(remaining, buffer.frameCapacity), to: buffer)
             switch status {
-            case .success: try file.write(from: buffer)
+            case .success:
+                let drop = Int(max(0, min(skip - before, AVAudioFramePosition(buffer.frameLength))))   // still inside the lead-in
+                if drop >= Int(buffer.frameLength) { continue }
+                if drop > 0 {
+                    for c in 0..<Int(buffer.format.channelCount) {
+                        let p = buffer.floatChannelData![c]
+                        memmove(p, p + drop, (Int(buffer.frameLength) - drop) * MemoryLayout<Float>.size)
+                    }
+                    buffer.frameLength -= AVAudioFrameCount(drop)
+                }
+                try file.write(from: buffer)
             case .error: throw NSError(domain: "FallingNotes", code: 1,
                                        userInfo: [NSLocalizedDescriptionKey: "Audio rendering failed."])
             default: break
