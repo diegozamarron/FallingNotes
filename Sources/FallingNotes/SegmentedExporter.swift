@@ -715,6 +715,18 @@ enum SegmentCache {
     }
 
     /// Deletes the least recently used segments once the cache is over its size limit.
+    /// Removes the work folders of exports that were interrupted (the app quit or crashed mid-export).
+    static func removeAbandonedWorkFolders() {
+        let temp = FileManager.default.temporaryDirectory
+        let cutoff = Date().addingTimeInterval(-6 * 3600)
+        for url in (try? FileManager.default.contentsOfDirectory(at: temp, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        where url.lastPathComponent.hasPrefix("fallingnotes-seg-") {
+            if let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate, modified < cutoff {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+    }
+
     static func prune() {
         let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey]
         guard let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: keys) else { return }

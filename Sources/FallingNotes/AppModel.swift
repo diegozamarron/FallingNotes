@@ -127,6 +127,7 @@ final class AppModel: ObservableObject {
 
     init() {
         loadSettings()
+        SegmentCache.removeAbandonedWorkFolders()
         // Remember the look and export choices between launches (saved a moment after the last change).
         settingsSaver = objectWillChange
             .debounce(for: .seconds(1), scheduler: RunLoop.main)
