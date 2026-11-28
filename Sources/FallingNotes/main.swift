@@ -177,6 +177,17 @@ if let i = CommandLine.arguments.firstIndex(of: "--bench"), CommandLine.argument
     exit(0)
 }
 
+// Test hook: FallingNotes --check-renderers song.mid  (CoreGraphics against Metal; exit status 1 on drift)
+if let i = CommandLine.arguments.firstIndex(of: "--check-renderers"), CommandLine.arguments.count > i + 1 {
+    do {
+        let song = try MIDIParser.load(url: URL(fileURLWithPath: CommandLine.arguments[i + 1]))
+        exit(checkRenderers(song: song) ? 0 : 1)
+    } catch {
+        print("Error: \(error.localizedDescription)")
+        exit(1)
+    }
+}
+
 // Headless mode for testing: FallingNotes --export in.mid out.mp4 [--fps 30] [--res 720|1080|2160|vertical] [--hevc] [--silent]
 //   [--look simple|polished|cinematic] [--mode cpu|hardware] [--no-cache] [--bitrate-scale 1.0] ...
 let args = CommandLine.arguments

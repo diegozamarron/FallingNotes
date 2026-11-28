@@ -58,7 +58,7 @@ struct ExportJob: Identifiable, @unchecked Sendable {
     let style: Style
     let audio: AudioSettings
     let options: ExportOptions
-    let config: HybridConfig
+    let config: ExportPlan
     let url: URL
 }
 

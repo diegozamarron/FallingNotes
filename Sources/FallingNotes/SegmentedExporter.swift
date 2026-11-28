@@ -18,7 +18,7 @@ enum EncoderLane: String {
     case x265          // libx265 (GPL), linked into the app: HEVC on the CPU cores
 }
 
-struct HybridConfig {
+struct ExportPlan {
     var hardwareLanes = 0
     var x264Lanes = 0
     var x265Lanes = 0
@@ -170,8 +170,8 @@ enum SegmentedExporter {
 
     /// Which encoders to use. The CPU encoders (x264 for H.264, x265 for HEVC) give the best quality for the size;
     /// the hardware encoder is slower for H.264 and faster for HEVC, and keeps the CPU cool and quiet.
-    static func plan(codec: VideoCodec, mode: EncodingMode) -> HybridConfig {
-        var c = HybridConfig()
+    static func plan(codec: VideoCodec, mode: EncodingMode) -> ExportPlan {
+        var c = ExportPlan()
         switch (mode, codec) {
         case (.hardware, _): c.hardwareLanes = 1
         case (.cpu, .h264): c.x264Lanes = x264Lanes
@@ -181,14 +181,14 @@ enum SegmentedExporter {
     }
 
     /// A name for the encoder, used for the cache and for remembering how fast it is on this Mac.
-    static func mode(for config: HybridConfig) -> String {
+    static func mode(for config: ExportPlan) -> String {
         config.x265Lanes > 0 ? "x265" : config.x264Lanes > 0 ? "x264" : "hardware"
     }
 
     /// Exports like `Exporter.export`, but splits the video into segments encoded at the same time by the hardware
     /// encoder and by software encoders, then joins them without re-encoding.
     @discardableResult
-    static func export(song: Song, style: Style, audio: AudioSettings, options: ExportOptions, config: HybridConfig,
+    static func export(song: Song, style: Style, audio: AudioSettings, options: ExportOptions, config: ExportPlan,
                        to url: URL, progress: @escaping @Sendable (Double) -> Void) async throws -> ExportStats {
         let (width, height) = options.resolution.size
         let fps = options.fps
@@ -278,7 +278,7 @@ enum SegmentedExporter {
         progress(1)
 
         if config.verbose {
-            print(String(format: "\n[hybrid] %d frames, %d segments of ~%.0fs | audio %.1fs | encode %.1fs (%.0f fps) | join %.1fs | total %.1fs",
+            print(String(format: "\n[export] %d frames, %d segments of ~%.0fs | audio %.1fs | encode %.1fs (%.0f fps) | join %.1fs | total %.1fs",
                          frameCount, segments.count, config.segmentSeconds, tAudio - t0, tEncode - tAudio,
                          Double(frameCount) / (tEncode - tAudio), tDone - tEncode, tDone - t0))
             print(laneStats.summary)
