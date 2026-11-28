@@ -199,71 +199,127 @@ private func hash01(_ a: Int, _ b: Int) -> CGFloat {
     return CGFloat(x % 10000) / 10000
 }
 
-/// Draws one frame. `ctx` must use a top-left origin (y grows downward).
-/// `videoTime` is the position on the preview/export timeline (0 = start of lead-in).
-func drawFrame(_ ctx: CGContext, size: CGSize, videoTime: Double, song: Song, style: Style) {
+// MARK: - Scene description
+//
+// A frame is first described as a list of simple drawing operations (`FrameScene`), by `buildScene`. Two backends draw
+// that list: `replay` (CoreGraphics, on the CPU) and `MetalRenderer` (on the GPU). The look is defined only once,
+// here, so the two can't drift apart.
+
+/// One filled shape. Which fields matter depends on `kind`.
+struct Draw {
+    enum Kind { case rect, rrect, linear, rrectLinear, radial, line }
+    var kind: Kind = .rect
+    var rect = CGRect.zero              // the shape; for `linear`/`radial` the region that is filled
+    var radius: CGFloat = 0             // corner radius (rrect, rrectLinear)
+    var colors: [CGColor] = []          // one colour, or the gradient's colours (2 or 3)
+    var locs: [CGFloat] = []            // gradient stop positions (same count as colors)
+    var y0: CGFloat = 0, y1: CGFloat = 0           // linear gradient axis (vertical)
+    var center = CGPoint.zero, endRadius: CGFloat = 0   // radial gradient
+    var extend = false                  // radial: keep the last colour beyond endRadius
+    var stroke: CGColor?                // rrect outline
+    var strokeWidth: CGFloat = 0
+    var p0 = CGPoint.zero, p1 = CGPoint.zero, width: CGFloat = 0   // line with round caps
+    var additive = false                // plusLighter blending
+    var clip: CGRect?                   // nothing is drawn outside this
+}
+
+enum Op {
+    case draw(Draw)
+    /// Everything up to `endGroup` is drawn opaque into one group, then the group is faded as a whole.
+    case beginGroup(alpha: CGFloat, clip: CGRect)
+    case endGroup
+    case legend
+}
+
+struct FrameScene {
+    var size: CGSize
+    var scale: CGFloat
+    var ops: [Op] = []
+}
+
+/// Describes one frame. `videoTime` is the position on the preview/export timeline (0 = start of lead-in).
+func buildScene(size: CGSize, videoTime: Double, song: Song, style: Style) -> FrameScene {
     let W = size.width, H = size.height
     let t = videoTime - Song.leadIn            // song time
     let scale = min(W, H) / 1080
+    var scene = FrameScene(size: size, scale: scale)
 
     let layout = KeyLayout(song: song, fullKeyboard: style.fullKeyboard, width: W)
     let kbH = min(H * 0.18, layout.whiteWidth * 5.6)
     let waterH = H - kbH
 
-    ctx.saveGState()
-    ctx.setFillColor(style.background)
-    ctx.fill(CGRect(x: 0, y: 0, width: W, height: H))
+    var clip: CGRect?
+    var additive = false
+    func emit(_ d: Draw) {
+        var d = d
+        d.clip = clip
+        d.additive = additive
+        scene.ops.append(.draw(d))
+    }
+    func rect(_ r: CGRect, _ c: CGColor) { emit(Draw(kind: .rect, rect: r, colors: [c])) }
+    func rrect(_ r: CGRect, _ radius: CGFloat, _ c: CGColor, stroke: CGColor? = nil, strokeWidth: CGFloat = 0) {
+        emit(Draw(kind: .rrect, rect: r, radius: radius, colors: [c], stroke: stroke, strokeWidth: strokeWidth))
+    }
+    /// Fills `r` with a vertical gradient running from `y0` to `y1` (and the end colours beyond them).
+    func linear(_ r: CGRect, _ colors: [CGColor], y0: CGFloat, y1: CGFloat, locs: [CGFloat]? = nil) {
+        emit(Draw(kind: .linear, rect: r, colors: colors, locs: locs ?? [0, 1], y0: y0, y1: y1))
+    }
+    func rrectLinear(_ r: CGRect, _ radius: CGFloat, _ colors: [CGColor], y0: CGFloat, y1: CGFloat, locs: [CGFloat]) {
+        emit(Draw(kind: .rrectLinear, rect: r, radius: radius, colors: colors, locs: locs, y0: y0, y1: y1))
+    }
+    func radial(_ r: CGRect, center: CGPoint, radius: CGFloat, _ colors: [CGColor], locs: [CGFloat], extend: Bool) {
+        emit(Draw(kind: .radial, rect: r, colors: colors, locs: locs, center: center, endRadius: radius, extend: extend))
+    }
+    func line(_ a: CGPoint, _ b: CGPoint, width: CGFloat, _ c: CGColor) {
+        emit(Draw(kind: .line, colors: [c], p0: a, p1: b, width: width))
+    }
+
+    rect(CGRect(x: 0, y: 0, width: W, height: H), style.background)
 
     let rich = style.mode != .simple
     let cinematic = style.mode == .cinematic
     let bgTop = darken(style.background, 0.45)
+    let water = CGRect(x: 0, y: 0, width: W, height: waterH)
     if rich {
-        ctx.saveGState()
-        ctx.clip(to: CGRect(x: 0, y: 0, width: W, height: waterH))
-        fillGradient(ctx, [bgTop, style.background, lighten(style.background, 0.06)],
-                     from: CGPoint(x: 0, y: 0), to: CGPoint(x: 0, y: waterH), locations: [0, 0.55, 1])
-        if cinematic, let g = CGGradient(colorsSpace: srgb, colors: [gray(1, 0.07), gray(1, 0)] as CFArray, locations: nil) {
-            // A quiet pool of light on the floor, where the keyboard is.
-            ctx.drawRadialGradient(g, startCenter: CGPoint(x: W / 2, y: waterH), startRadius: 0,
-                                   endCenter: CGPoint(x: W / 2, y: waterH), endRadius: max(W * 0.55, waterH * 0.9), options: [])
-        }
+        clip = water
+        linear(water, [bgTop, style.background, lighten(style.background, 0.06)],
+               y0: 0, y1: waterH, locs: [0, 0.55, 1])
         if cinematic {
+            // A quiet pool of light on the floor, where the keyboard is.
+            radial(water, center: CGPoint(x: W / 2, y: waterH), radius: max(W * 0.55, waterH * 0.9),
+                   [gray(1, 0.07), gray(1, 0)], locs: [0, 1], extend: false)
             // The light at the bottom slowly drifts through a few hues over the length of the song.
             let hue = 0.60 + 0.14 * CGFloat(sin(t * 0.08))
-            fillGradient(ctx, [hsv(hue, 0.7, 0.9, 0), hsv(hue, 0.7, 0.9, 0.16)],
-                         from: CGPoint(x: 0, y: waterH * 0.25), to: CGPoint(x: 0, y: waterH))
+            linear(water, [hsv(hue, 0.7, 0.9, 0), hsv(hue, 0.7, 0.9, 0.16)], y0: waterH * 0.25, y1: waterH)
         }
-        ctx.restoreGState()
+        clip = nil
     }
 
     // Faint octave lines on the waterfall. Snapped to whole pixels and drawn as crisp rectangles: a thin,
     // faint, anti-aliased line sits across two pixel columns, which a video encoder renders as a shimmer.
-    ctx.setFillColor(CGColor(gray: 1, alpha: rich ? 0.11 : 0.08))
     let lineW = max(1, scale.rounded())
+    let octaveColor = CGColor(gray: 1, alpha: rich ? 0.11 : 0.08)
     for p in layout.lo...layout.hi where p % 12 == 0 {
-        ctx.fill(CGRect(x: layout.keyX(p).x.rounded(), y: 0, width: lineW, height: waterH))
+        rect(CGRect(x: layout.keyX(p).x.rounded(), y: 0, width: lineW, height: waterH), octaveColor)
     }
 
     // Falling notes.
     var activeColor = [CGColor?](repeating: nil, count: 128)
     var lit = [CGFloat](repeating: 0, count: 128)   // 1 while a key sounds, then fades out after it is released
     let release = rich ? max(style.keyFade, 0) : 0
-    ctx.saveGState()
-    ctx.clip(to: CGRect(x: 0, y: 0, width: W, height: waterH))
+    clip = water
     let notes = song.notes
     let firstIndex = lowerBound(notes, start: t - song.maxDuration - release - 0.01)
     let gap = max(1.5, 2.5 * scale)
     let strokeColors = style.trackColors.map { darken($0, 0.35) }
-    ctx.setLineWidth(max(1, 1.2 * scale))
+    let strokeW = max(1, 1.2 * scale)
     // Two passes: faint background parts first (translucent, no glow, don't light keys), then the main parts on top.
     for pass in 0..<2 {
     if pass == 0 && style.faint.isEmpty { continue }
     if pass == 0 {
         // Draw the faint notes opaque into one group and fade the group as a whole, so overlapping
         // notes don't stack up and look brighter than the rest.
-        ctx.setAlpha(style.faintOpacity)
-        ctx.beginTransparencyLayer(auxiliaryInfo: nil)
-        ctx.setAlpha(1)
+        scene.ops.append(.beginGroup(alpha: style.faintOpacity, clip: water))
     }
     var i = firstIndex
     while i < notes.count, notes[i].start <= t + style.fallSeconds {
@@ -285,63 +341,49 @@ func drawFrame(_ ctx: CGContext, size: CGSize, videoTime: Double, song: Song, st
         let w = key.w - inset * 2
         let yBottom = waterH - CGFloat((n.start - t) / style.fallSeconds) * waterH - gap / 2
         let yTop = waterH - CGFloat((n.end - t) / style.fallSeconds) * waterH + gap / 2
-        let rect = CGRect(x: x, y: yTop, width: w, height: max(yBottom - yTop, 4 * scale))
+        let r = CGRect(x: x, y: yTop, width: w, height: max(yBottom - yTop, 4 * scale))
         let active = !isFaint && n.start <= t && t < n.end
         let base = style.color(n.part)
         let color = active ? lighten(base, 0.25) : base
         if active { activeColor[n.pitch] = color; lit[n.pitch] = 1 }
 
-        let radius = min(w * 0.28, 7 * scale, rect.height / 2)
-        let path = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+        let radius = min(w * 0.28, 7 * scale, r.height / 2)
         if active && style.glow {
-            // Cheap glow: a few translucent halos. (A real CG shadow runs a full-size blur per note per frame,
-            // which dominated the cost on busy pieces.)
+            // Cheap glow: a few translucent halos.
             let halos: [(CGFloat, CGFloat)] = cinematic
                 ? [(14, 0.06), (8, 0.11), (4, 0.18)]
                 : [(10, 0.10), (6, 0.14), (3, 0.22)]
             for (grow, alpha) in halos {
                 let g = grow * scale
-                let hr = rect.insetBy(dx: -g, dy: -g)
+                let hr = r.insetBy(dx: -g, dy: -g)
                 let hrad = min(radius + g, hr.width / 2, hr.height / 2)
-                ctx.setFillColor(base.copy(alpha: alpha) ?? base)
-                ctx.addPath(CGPath(roundedRect: hr, cornerWidth: hrad, cornerHeight: hrad, transform: nil))
-                ctx.fillPath()
+                rrect(hr, hrad, base.copy(alpha: alpha) ?? base)
             }
         }
         if rich {
             // Clean: one flat colour, no outline or texture. Sounding notes are simply brighter.
-            ctx.setFillColor(color)
-            ctx.addPath(path)
-            ctx.fillPath()
+            rrect(r, radius, color)
         } else {
-            ctx.setFillColor(color)
-            ctx.setStrokeColor(strokeColors.isEmpty ? base : strokeColors[n.part % strokeColors.count])
-            ctx.addPath(path)
-            ctx.drawPath(using: .fillStroke)   // one draw call per note
+            rrect(r, radius, color, stroke: strokeColors.isEmpty ? base : strokeColors[n.part % strokeColors.count],
+                  strokeWidth: strokeW)
         }
     }
-    if pass == 0 {
-        ctx.endTransparencyLayer()   // composites the group at the faint opacity
-        ctx.setAlpha(1)              // ending the group restores the faint alpha; foreground notes must be opaque
+    if pass == 0 { scene.ops.append(.endGroup) }
     }
-    }
-    ctx.setAlpha(1)
 
     if rich {
         // Depth: far notes sit dim in the dark and come into the light as they near the keyboard.
         let fadeH = waterH * (cinematic ? 0.72 : 0.10)
-        ctx.saveGState()
-        ctx.clip(to: CGRect(x: 0, y: 0, width: W, height: fadeH))
+        let fade = CGRect(x: 0, y: 0, width: W, height: fadeH)
         if cinematic {
-            fillGradient(ctx, [bgTop.copy(alpha: 0.88) ?? bgTop, bgTop.copy(alpha: 0.4) ?? bgTop, bgTop.copy(alpha: 0) ?? bgTop],
-                         from: CGPoint(x: 0, y: 0), to: CGPoint(x: 0, y: fadeH), locations: [0, 0.55, 1])
+            linear(fade, [bgTop.copy(alpha: 0.88) ?? bgTop, bgTop.copy(alpha: 0.4) ?? bgTop, bgTop.copy(alpha: 0) ?? bgTop],
+                   y0: 0, y1: fadeH, locs: [0, 0.55, 1])
         } else {
-            fillGradient(ctx, [bgTop, bgTop.copy(alpha: 0) ?? bgTop], from: CGPoint(x: 0, y: 0), to: CGPoint(x: 0, y: fadeH))
+            linear(fade, [bgTop, bgTop.copy(alpha: 0) ?? bgTop], y0: 0, y1: fadeH)
         }
-        ctx.restoreGState()
     }
     if cinematic {
-        ctx.setBlendMode(.plusLighter)
+        additive = true
         // The light the keys give off: a thin band along the strike line with a hot edge. On busy passages the
         // bands of neighbouring keys merge into one glow that follows the music.
         let bandH = max(24 * scale, waterH * 0.05)
@@ -349,13 +391,9 @@ func drawFrame(_ ctx: CGContext, size: CGSize, videoTime: Double, song: Song, st
             guard let c = activeColor[p], lit[p] > 0 else { continue }
             let k = layout.keyX(p)
             let a = lit[p]
-            ctx.saveGState()
-            ctx.clip(to: CGRect(x: k.x - k.w * 0.2, y: waterH - bandH, width: k.w * 1.4, height: bandH))
-            fillGradient(ctx, [c.copy(alpha: 0.6 * a) ?? c, c.copy(alpha: 0) ?? c],
-                         from: CGPoint(x: 0, y: waterH), to: CGPoint(x: 0, y: waterH - bandH))
-            ctx.restoreGState()
-            ctx.setFillColor(lighten(c, 0.6).copy(alpha: 0.9 * a) ?? c)
-            ctx.fill(CGRect(x: k.x, y: waterH - 2 * scale, width: k.w, height: 2 * scale))
+            linear(CGRect(x: k.x - k.w * 0.2, y: waterH - bandH, width: k.w * 1.4, height: bandH),
+                   [c.copy(alpha: 0.6 * a) ?? c, c.copy(alpha: 0) ?? c], y0: waterH, y1: waterH - bandH)
+            rect(CGRect(x: k.x, y: waterH - 2 * scale, width: k.w, height: 2 * scale), lighten(c, 0.6).copy(alpha: 0.9 * a) ?? c)
         }
         // Embers kicked up when a note starts. They behave like real ones: thrown up in a narrow cone at different
         // speeds, slowed by drag, pulled down by gravity, drawn as short streaks along their path (not dots),
@@ -365,7 +403,6 @@ func drawFrame(_ ctx: CGContext, size: CGSize, videoTime: Double, song: Song, st
         var onsets = 0
         for q in j..<notes.count { if notes[q].start > t { break }; onsets += 1 }
         let emberCount = onsets > 40 ? 1 : (onsets > 15 ? 2 : 4)
-        ctx.setLineCap(.round)
         while j < notes.count, notes[j].start <= t {
             let n = notes[j]
             defer { j += 1 }
@@ -388,114 +425,167 @@ func drawFrame(_ ctx: CGContext, size: CGSize, videoTime: Double, song: Song, st
                 let head = position(age), tail = position(max(age - 0.07, 0))
                 let life01 = CGFloat(age / life)
                 let size = (1.3 + hash01(j, q * 5 + 5) * 1.8) * scale
-                ctx.setStrokeColor(mix(hot, cool, min(1, life01 * 1.8)).copy(alpha: pow(1 - life01, 0.9)) ?? cool)
-                ctx.setLineWidth(size * (1 - life01 * 0.5))
-                ctx.move(to: tail)
-                ctx.addLine(to: head)
-                ctx.strokePath()
+                line(tail, head, width: size * (1 - life01 * 0.5),
+                     mix(hot, cool, min(1, life01 * 1.8)).copy(alpha: pow(1 - life01, 0.9)) ?? cool)
             }
         }
-        ctx.setBlendMode(.normal)
+        additive = false
         // Vignette.
-        if let g = CGGradient(colorsSpace: srgb, colors: [gray(0, 0), gray(0, 0), gray(0, 0.42)] as CFArray,
-                              locations: [0, 0.5, 1]) {
-            let c = CGPoint(x: W / 2, y: waterH * 0.6)
-            ctx.drawRadialGradient(g, startCenter: c, startRadius: 0, endCenter: c,
-                                   endRadius: hypot(W / 2, waterH * 0.7), options: [.drawsAfterEndLocation])
-        }
+        radial(water, center: CGPoint(x: W / 2, y: waterH * 0.6), radius: hypot(W / 2, waterH * 0.7),
+               [gray(0, 0), gray(0, 0), gray(0, 0.42)], locs: [0, 0.5, 1], extend: true)
     }
-    ctx.restoreGState()
+    clip = nil
 
-    // Keyboard, drawn with as few draw calls as possible (this runs 60 times a second in the preview).
+    // Keyboard.
     let whiteTop = waterH
+    let keyboard = CGRect(x: 0, y: whiteTop, width: W, height: kbH)
     if rich {
-        ctx.saveGState()
-        ctx.clip(to: CGRect(x: 0, y: whiteTop, width: W, height: kbH))
-        fillGradient(ctx, [gray(0.99), gray(0.97), gray(0.84)], from: CGPoint(x: 0, y: whiteTop),
-                     to: CGPoint(x: 0, y: whiteTop + kbH), locations: [0, 0.6, 1])
-        ctx.restoreGState()
+        linear(keyboard, [gray(0.99), gray(0.97), gray(0.84)], y0: whiteTop, y1: whiteTop + kbH, locs: [0, 0.6, 1])
     } else {
-        ctx.setFillColor(CGColor(gray: 0.96, alpha: 1))
-        ctx.fill(CGRect(x: 0, y: whiteTop, width: W, height: kbH))
+        rect(keyboard, CGColor(gray: 0.96, alpha: 1))
     }
     for p in layout.lo...layout.hi where !isBlack(p) {
         if var c = activeColor[p] {
             if lit[p] > 0 && lit[p] < 1 { c = mix(gray(0.97), c, lit[p]) }
             let k = layout.keyX(p)
+            let kr = CGRect(x: k.x, y: whiteTop, width: k.w, height: kbH)
             if rich {
-                ctx.saveGState()
-                ctx.clip(to: CGRect(x: k.x, y: whiteTop, width: k.w, height: kbH))
-                fillGradient(ctx, [lighten(c, 0.15), c, darken(c, 0.18)], from: CGPoint(x: 0, y: whiteTop),
-                             to: CGPoint(x: 0, y: whiteTop + kbH), locations: [0, 0.5, 1])
-                ctx.restoreGState()
+                linear(kr, [lighten(c, 0.15), c, darken(c, 0.18)], y0: whiteTop, y1: whiteTop + kbH, locs: [0, 0.5, 1])
             } else {
-                ctx.setFillColor(c)
-                ctx.fill(CGRect(x: k.x, y: whiteTop, width: k.w, height: kbH))
+                rect(kr, c)
             }
         }
     }
     // Key separators: whole-pixel filled rects. A 1px stroke at a fractional x is bright where it lands on one
     // pixel column and half as bright where it straddles two, so neighbouring keys' outlines would alternate.
-    ctx.setFillColor(rich ? gray(0.62) : CGColor(gray: 0.45, alpha: 1))
+    let sepColor = rich ? gray(0.62) : CGColor(gray: 0.45, alpha: 1)
     let sepW = max(1, scale.rounded())
     for p in layout.lo...layout.hi where !isBlack(p) && p != layout.lo {
-        ctx.fill(CGRect(x: layout.keyX(p).x.rounded(), y: whiteTop, width: sepW, height: kbH))
+        rect(CGRect(x: layout.keyX(p).x.rounded(), y: whiteTop, width: sepW, height: kbH), sepColor)
     }
 
     if rich {
         // The felt strip casts a soft shadow onto the keys.
-        ctx.saveGState()
-        ctx.clip(to: CGRect(x: 0, y: whiteTop, width: W, height: 14 * scale))
-        fillGradient(ctx, [gray(0, 0.45), gray(0, 0)], from: CGPoint(x: 0, y: whiteTop), to: CGPoint(x: 0, y: whiteTop + 14 * scale))
-        ctx.restoreGState()
+        linear(CGRect(x: 0, y: whiteTop, width: W, height: 14 * scale), [gray(0, 0.45), gray(0, 0)],
+               y0: whiteTop, y1: whiteTop + 14 * scale)
     }
     let blackH = kbH * 0.62
-    let blackKeys = CGMutablePath()
-    var activeBlack: [(CGRect, CGColor, Bool)] = []   // (key, colour, idle)
+    let blackRadius = 2.5 * scale
     for p in layout.lo...layout.hi where isBlack(p) {
         let k = layout.keyX(p)
         let bx = k.x.rounded(), bx2 = (k.x + k.w).rounded()
         let r = CGRect(x: bx, y: whiteTop, width: bx2 - bx, height: blackH)   // whole-pixel edges: same sharpness on every key
-        if let c = activeColor[p] {
-            activeBlack.append((r, lit[p] < 1 ? mix(gray(0.09), darken(c, 0.25), lit[p]) : darken(c, 0.25), false))
-        } else if rich {
-            activeBlack.append((r, gray(0.09), true))   // drawn with the shaded look below
-        } else {
-            blackKeys.addRoundedRect(in: r, cornerWidth: 2.5 * scale, cornerHeight: 2.5 * scale)
-        }
-    }
-    ctx.addPath(blackKeys)
-    ctx.setFillColor(CGColor(gray: 0.09, alpha: 1))
-    ctx.fillPath()
-    for (r, c, idle) in activeBlack {
-        let rr = CGPath(roundedRect: r, cornerWidth: 2.5 * scale, cornerHeight: 2.5 * scale, transform: nil)
+        let c: CGColor?, idle: Bool
+        if let ac = activeColor[p] {
+            c = lit[p] < 1 ? mix(gray(0.09), darken(ac, 0.25), lit[p]) : darken(ac, 0.25); idle = false
+        } else { c = nil; idle = true }
         if rich {
-            ctx.saveGState()
-            ctx.addPath(rr)
-            ctx.clip()
-            fillGradient(ctx, idle ? [gray(0.26), gray(0.09), gray(0.03)] : [lighten(c, 0.1), c, darken(c, 0.4)],
-                         from: CGPoint(x: 0, y: r.minY), to: CGPoint(x: 0, y: r.maxY), locations: [0, 0.6, 1])
-            ctx.setFillColor(gray(1, idle ? 0.13 : 0.2))
-            ctx.fill(CGRect(x: r.minX + r.width * 0.16, y: r.minY, width: r.width * 0.2, height: r.height * 0.86))
-            ctx.restoreGState()
+            let col = c ?? gray(0.09)
+            rrectLinear(r, blackRadius, idle ? [gray(0.26), gray(0.09), gray(0.03)] : [lighten(col, 0.1), col, darken(col, 0.4)],
+                        y0: r.minY, y1: r.maxY, locs: [0, 0.6, 1])
+            rect(CGRect(x: r.minX + r.width * 0.16, y: r.minY, width: r.width * 0.2, height: r.height * 0.86),
+                 gray(1, idle ? 0.13 : 0.2))
         } else {
-            ctx.addPath(rr)
-            ctx.setFillColor(c)
-            ctx.fillPath()
+            rrect(r, blackRadius, c ?? CGColor(gray: 0.09, alpha: 1))
         }
     }
     // Red felt strip along the top of the keys.
+    let felt = CGRect(x: 0, y: whiteTop - 3 * scale, width: W, height: 3 * scale)
     if rich {
-        ctx.saveGState()
-        ctx.clip(to: CGRect(x: 0, y: whiteTop - 3 * scale, width: W, height: 3 * scale))
-        fillGradient(ctx, [CGColor(srgbRed: 0.9, green: 0.16, blue: 0.2, alpha: 1), CGColor(srgbRed: 0.5, green: 0.05, blue: 0.09, alpha: 1)],
-                     from: CGPoint(x: 0, y: whiteTop - 3 * scale), to: CGPoint(x: 0, y: whiteTop))
-        ctx.restoreGState()
+        linear(felt, [CGColor(srgbRed: 0.9, green: 0.16, blue: 0.2, alpha: 1), CGColor(srgbRed: 0.5, green: 0.05, blue: 0.09, alpha: 1)],
+               y0: whiteTop - 3 * scale, y1: whiteTop)
     } else {
-        ctx.setFillColor(CGColor(srgbRed: 0.72, green: 0.1, blue: 0.14, alpha: 1))
-        ctx.fill(CGRect(x: 0, y: whiteTop - 3 * scale, width: W, height: 3 * scale))
+        rect(felt, CGColor(srgbRed: 0.72, green: 0.1, blue: 0.14, alpha: 1))
     }
-    if !style.legend.isEmpty { drawLegend(ctx, size: size, scale: scale, style: style) }
+    if !style.legend.isEmpty { scene.ops.append(.legend) }
+    return scene
+}
+
+/// Draws one frame with CoreGraphics. `ctx` must use a top-left origin (y grows downward).
+/// `videoTime` is the position on the preview/export timeline (0 = start of lead-in).
+func drawFrame(_ ctx: CGContext, size: CGSize, videoTime: Double, song: Song, style: Style) {
+    let scene = buildScene(size: size, videoTime: videoTime, song: song, style: style)
+    replay(scene, in: ctx, style: style)
+}
+
+/// Draws a scene with CoreGraphics. The reference rendering: the Metal renderer is checked against this.
+func replay(_ scene: FrameScene, in ctx: CGContext, style: Style) {
+    ctx.saveGState()
+    var clip: CGRect?
+    var additive = false
+    var inGroup = false
+    /// Puts the graphics state back to "no clip, normal blending", then applies what the next shape needs.
+    func apply(_ newClip: CGRect?, _ newAdditive: Bool) {
+        if inGroup { return }       // inside a group the state must stay as it was when the group began
+        if newClip == clip && newAdditive == additive { return }
+        ctx.restoreGState()
+        ctx.saveGState()
+        if let newClip { ctx.clip(to: newClip) }
+        if newAdditive { ctx.setBlendMode(.plusLighter) }
+        clip = newClip
+        additive = newAdditive
+    }
+    for op in scene.ops {
+        switch op {
+        case .beginGroup(let alpha, let groupClip):
+            apply(groupClip, false)
+            ctx.setAlpha(alpha)
+            ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+            ctx.setAlpha(1)
+            inGroup = true
+        case .endGroup:
+            ctx.endTransparencyLayer()
+            inGroup = false
+            ctx.restoreGState()      // also drops the group's alpha
+            ctx.saveGState()
+            clip = nil; additive = false
+        case .legend:
+            apply(nil, false)
+            drawLegend(ctx, size: scene.size, scale: scene.scale, style: style)
+        case .draw(let d):
+            apply(d.clip, d.additive)
+            switch d.kind {
+            case .rect:
+                ctx.setFillColor(d.colors[0])
+                ctx.fill(d.rect)
+            case .rrect:
+                ctx.setFillColor(d.colors[0])
+                ctx.addPath(CGPath(roundedRect: d.rect, cornerWidth: d.radius, cornerHeight: d.radius, transform: nil))
+                if let stroke = d.stroke {
+                    ctx.setStrokeColor(stroke)
+                    ctx.setLineWidth(d.strokeWidth)
+                    ctx.drawPath(using: .fillStroke)
+                } else {
+                    ctx.fillPath()
+                }
+            case .linear:
+                ctx.saveGState()
+                ctx.clip(to: d.rect)
+                fillGradient(ctx, d.colors, from: CGPoint(x: 0, y: d.y0), to: CGPoint(x: 0, y: d.y1), locations: d.locs)
+                ctx.restoreGState()
+            case .rrectLinear:
+                ctx.saveGState()
+                ctx.addPath(CGPath(roundedRect: d.rect, cornerWidth: d.radius, cornerHeight: d.radius, transform: nil))
+                ctx.clip()
+                fillGradient(ctx, d.colors, from: CGPoint(x: 0, y: d.y0), to: CGPoint(x: 0, y: d.y1), locations: d.locs)
+                ctx.restoreGState()
+            case .radial:
+                guard let g = CGGradient(colorsSpace: srgb, colors: d.colors as CFArray, locations: d.locs) else { break }
+                ctx.saveGState()
+                ctx.clip(to: d.rect)
+                ctx.drawRadialGradient(g, startCenter: d.center, startRadius: 0, endCenter: d.center, endRadius: d.endRadius,
+                                       options: d.extend ? [.drawsAfterEndLocation] : [])
+                ctx.restoreGState()
+            case .line:
+                ctx.setLineCap(.round)
+                ctx.setStrokeColor(d.colors[0])
+                ctx.setLineWidth(d.width)
+                ctx.move(to: d.p0)
+                ctx.addLine(to: d.p1)
+                ctx.strokePath()
+            }
+        }
+    }
     ctx.restoreGState()
 }
 
