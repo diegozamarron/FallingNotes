@@ -17,12 +17,19 @@ final class MetalRenderer: @unchecked Sendable {
         return MetalRenderer()
     }()
 
+    /// How strong the dither noise is, in 8-bit levels (1 = triangular noise up to one level). Enough to break up
+    /// the steps of slow gradients; more costs the video encoder bits (bigger files, slower encoding).
+    static let ditherAmount: Float = Float(ProcessInfo.processInfo.environment["FN_DITHER"] ?? "") ?? 1.0
+
     private let device: MTLDevice
     private let queue: MTLCommandQueue
     private let shapePSO: MTLRenderPipelineState
     private let additivePSO: MTLRenderPipelineState
     private let compositePSO: MTLRenderPipelineState
     private let nv12PSO: MTLComputePipelineState
+    private let bgraPSO: MTLComputePipelineState
+    /// Limits frames in flight (each holds full-size 16-bit textures). The GPU work per frame is tiny, so a few is plenty.
+    private let inFlight = DispatchSemaphore(value: 6)
     private let textureCache: CVMetalTextureCache
     private let lock = NSLock()
     private var free: [Resources] = []
@@ -69,7 +76,7 @@ final class MetalRenderer: @unchecked Sendable {
             d.vertexFunction = library.makeFunction(name: "vs_shape")
             d.fragmentFunction = library.makeFunction(name: fragment)
             let a = d.colorAttachments[0]!
-            a.pixelFormat = .bgra8Unorm
+            a.pixelFormat = .rgba16Float   // drawn in 16-bit float; dithered down to 8 bits at the end
             a.isBlendingEnabled = true
             // Output is premultiplied. Normal: src + dst * (1 - srcAlpha). Additive (plusLighter): src + dst.
             a.sourceRGBBlendFactor = .one
@@ -80,9 +87,10 @@ final class MetalRenderer: @unchecked Sendable {
         }
         guard let s = pipeline("fs_shape", additive: false), let a = pipeline("fs_shape", additive: true),
               let c = pipeline("fs_composite", additive: false),
-              let fn = library.makeFunction(name: "nv12"), let nv = try? device.makeComputePipelineState(function: fn)
+              let fn = library.makeFunction(name: "nv12"), let nv = try? device.makeComputePipelineState(function: fn),
+              let fb = library.makeFunction(name: "to_bgra"), let bg = try? device.makeComputePipelineState(function: fb)
         else { return nil }
-        shapePSO = s; additivePSO = a; compositePSO = c; nv12PSO = nv
+        shapePSO = s; additivePSO = a; compositePSO = c; nv12PSO = nv; bgraPSO = bg
         var cache: CVMetalTextureCache?
         guard CVMetalTextureCacheCreate(nil, nil, device, nil, &cache) == kCVReturnSuccess, let cache else { return nil }
         textureCache = cache
@@ -93,15 +101,11 @@ final class MetalRenderer: @unchecked Sendable {
     /// Draws into a 32BGRA pixel buffer (IOSurface-backed, Metal-compatible). Used by the preview.
     func renderBGRA(_ scene: FrameScene, style: Style, into pb: CVPixelBuffer) -> Bool {
         let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
-        guard let (ref, tex) = planeTexture(pb, plane: 0, format: .bgra8Unorm, width: w, height: h, write: false) else { return false }
+        guard let (ref, tex) = planeTexture(pb, plane: 0, format: .bgra8Unorm, width: w, height: h, write: true) else { return false }
         _ = ref
-        let res = acquire(w, h)
-        defer { release(res) }
-        guard let cb = queue.makeCommandBuffer() else { return false }
-        encode(scene, style: style, target: tex, resources: res, commandBuffer: cb)
-        cb.commit()
-        cb.waitUntilCompleted()
-        return cb.status == .completed
+        return finish(scene, style: style, width: w, height: h, dither: MetalRenderer.ditherAmount) { cb, res in
+            self.convertToBGRA(res.main, into: tex, dither: MetalRenderer.ditherAmount, commandBuffer: cb)
+        }
     }
 
     /// Draws a frame and converts it to NV12 (BT.709, video range) in a pixel buffer from the export pool.
@@ -111,42 +115,58 @@ final class MetalRenderer: @unchecked Sendable {
               let (cRef, cTex) = planeTexture(pb, plane: 1, format: .rg8Unorm, width: w / 2, height: h / 2, write: true)
         else { return false }
         _ = (yRef, cRef)
-        let res = acquire(w, h)
-        defer { release(res) }
-        guard let cb = queue.makeCommandBuffer() else { return false }
-        encode(scene, style: style, target: res.main, resources: res, commandBuffer: cb)
-        if let enc = cb.makeComputeCommandEncoder() {
-            enc.setComputePipelineState(nv12PSO)
+        return finish(scene, style: style, width: w, height: h, dither: 1) { cb, res in
+            guard let enc = cb.makeComputeCommandEncoder() else { return }
+            var dither: Float = MetalRenderer.ditherAmount
+            enc.setComputePipelineState(self.nv12PSO)
             enc.setTexture(res.main, index: 0)
             enc.setTexture(yTex, index: 1)
             enc.setTexture(cTex, index: 2)
+            enc.setBytes(&dither, length: 4, index: 0)
             enc.dispatchThreads(MTLSize(width: w / 2, height: h / 2, depth: 1),
                                 threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
             enc.endEncoding()
         }
+    }
+
+    /// Draws into a plain bitmap (for tests): returns tightly packed BGRA bytes, top row first.
+    func renderToBytes(_ scene: FrameScene, style: Style, dither: Float = 0) -> [UInt8]? {
+        let w = Int(scene.size.width), h = Int(scene.size.height)
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
+        d.usage = [.shaderWrite, .shaderRead]
+        d.storageMode = .shared
+        guard let out = device.makeTexture(descriptor: d) else { return nil }
+        guard finish(scene, style: style, width: w, height: h, dither: dither, { cb, res in
+            self.convertToBGRA(res.main, into: out, dither: dither, commandBuffer: cb)
+        }) else { return nil }
+        var bytes = [UInt8](repeating: 0, count: w * h * 4)
+        out.getBytes(&bytes, bytesPerRow: w * 4, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+        return bytes
+    }
+
+    /// Draws the scene into the working texture, lets `after` add the final conversion, and waits for the GPU.
+    private func finish(_ scene: FrameScene, style: Style, width: Int, height: Int, dither: Float,
+                        _ after: (MTLCommandBuffer, Resources) -> Void) -> Bool {
+        let res = acquire(width, height)
+        defer { release(res) }
+        guard let cb = queue.makeCommandBuffer() else { return false }
+        encode(scene, style: style, target: res.main, resources: res, commandBuffer: cb)
+        after(cb, res)
         cb.commit()
         cb.waitUntilCompleted()
         return cb.status == .completed
     }
 
-    /// Draws into a plain bitmap (for tests): returns tightly packed BGRA bytes, top row first.
-    func renderToBytes(_ scene: FrameScene, style: Style) -> [UInt8]? {
-        let w = Int(scene.size.width), h = Int(scene.size.height)
-        let res = acquire(w, h)
-        defer { release(res) }
-        guard let cb = queue.makeCommandBuffer() else { return nil }
-        encode(scene, style: style, target: res.main, resources: res, commandBuffer: cb)
-        let readback = device.makeBuffer(length: w * h * 4, options: .storageModeShared)!
-        if let blit = cb.makeBlitCommandEncoder() {
-            blit.copy(from: res.main, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                      sourceSize: MTLSize(width: w, height: h, depth: 1), to: readback, destinationOffset: 0,
-                      destinationBytesPerRow: w * 4, destinationBytesPerImage: w * h * 4)
-            blit.endEncoding()
-        }
-        cb.commit()
-        cb.waitUntilCompleted()
-        guard cb.status == .completed else { return nil }
-        return Array(UnsafeBufferPointer(start: readback.contents().assumingMemoryBound(to: UInt8.self), count: w * h * 4))
+    private func convertToBGRA(_ src: MTLTexture, into dst: MTLTexture, dither: Float, commandBuffer cb: MTLCommandBuffer) {
+        guard let enc = cb.makeComputeCommandEncoder() else { return }
+        var amount = dither
+        enc.setComputePipelineState(bgraPSO)
+        enc.setTexture(src, index: 0)
+        enc.setTexture(dst, index: 1)
+        enc.setBytes(&amount, length: 4, index: 0)
+        enc.dispatchThreads(MTLSize(width: dst.width, height: dst.height, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+        enc.endEncoding()
     }
 
     // MARK: Resources
@@ -162,6 +182,7 @@ final class MetalRenderer: @unchecked Sendable {
     }
 
     private func acquire(_ w: Int, _ h: Int) -> Resources {
+        inFlight.wait()
         lock.lock()
         if let i = free.firstIndex(where: { $0.width == w && $0.height == h }) {
             let r = free.remove(at: i)
@@ -169,7 +190,7 @@ final class MetalRenderer: @unchecked Sendable {
             return r
         }
         lock.unlock()
-        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
         d.usage = [.renderTarget, .shaderRead]
         d.storageMode = .private
         let main = device.makeTexture(descriptor: d)!
@@ -180,8 +201,9 @@ final class MetalRenderer: @unchecked Sendable {
     private func release(_ r: Resources) {
         lock.lock()
         free.append(r)
-        if free.count > 12 { free.removeFirst() }   // keep a handful for reuse, drop stale sizes
+        if free.count > 6 { free.removeFirst() }   // keep a few for reuse, drop stale sizes
         lock.unlock()
+        inFlight.signal()
     }
 
     /// The legend panel, drawn once with CoreGraphics and kept as a texture while it doesn't change.
@@ -336,7 +358,7 @@ final class MetalRenderer: @unchecked Sendable {
             case .beginGroup:
                 enc.endEncoding()
                 if resources.group == nil {
-                    let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
+                    let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
                     d.usage = [.renderTarget, .shaderRead]
                     d.storageMode = .private
                     resources.group = device.makeTexture(descriptor: d)
@@ -460,18 +482,25 @@ final class MetalRenderer: @unchecked Sendable {
         return c * insts[in.inst].g.x;
     }
 
+    // A fixed pattern (the same on every frame, so it can't shimmer) of noise between -1 and 1 that is
+    // added before rounding to 8 bits, turning the steps of slow gradients into fine grain.
+    float ign(float2 p, float off) { return fract(52.9829189 * fract(dot(p + off, float2(0.06711056, 0.00583715)))); }
+    float tpdf(uint2 p, float off) { return ign(float2(p), off) + ign(float2(p), off + 41.0) - 1.0; }
+
     // RGB (sRGB-encoded, as drawn) to NV12: BT.709, video range. Each thread handles a 2x2 block.
     kernel void nv12(texture2d<float, access::read> src [[texture(0)]],
                      texture2d<float, access::write> yT [[texture(1)]],
                      texture2d<float, access::write> cT [[texture(2)]],
+                     constant float& dither [[buffer(0)]],
                      uint2 gid [[thread_position_in_grid]]) {
         uint2 o = gid * 2;
         float3 sum = float3(0.0);
         for (uint dy = 0; dy < 2; dy++) {
             for (uint dx = 0; dx < 2; dx++) {
-                float3 c = src.read(o + uint2(dx, dy)).rgb;
+                uint2 q = o + uint2(dx, dy);
+                float3 c = clamp(src.read(q).rgb, 0.0, 1.0);
                 float y = dot(c, float3(0.2126, 0.7152, 0.0722));
-                yT.write(float4((16.0 + 219.0 * y) / 255.0, 0.0, 0.0, 0.0), o + uint2(dx, dy));
+                yT.write(float4((16.0 + 219.0 * y + dither * tpdf(q, 0.0)) / 255.0, 0.0, 0.0, 0.0), q);
                 sum += c;
             }
         }
@@ -479,7 +508,18 @@ final class MetalRenderer: @unchecked Sendable {
         float y = dot(a, float3(0.2126, 0.7152, 0.0722));
         float cb = (a.b - y) / 1.8556;
         float cr = (a.r - y) / 1.5748;
-        cT.write(float4((128.0 + 224.0 * cb) / 255.0, (128.0 + 224.0 * cr) / 255.0, 0.0, 0.0), gid);
+        cT.write(float4((128.0 + 224.0 * cb + dither * 0.7 * tpdf(gid, 13.0)) / 255.0,
+                        (128.0 + 224.0 * cr + dither * 0.7 * tpdf(gid, 29.0)) / 255.0, 0.0, 0.0), gid);
+    }
+
+    // The 16-bit working image to the 8-bit BGRA of the preview (and tests).
+    kernel void to_bgra(texture2d<float, access::read> src [[texture(0)]],
+                        texture2d<float, access::write> dst [[texture(1)]],
+                        constant float& dither [[buffer(0)]],
+                        uint2 gid [[thread_position_in_grid]]) {
+        float3 c = clamp(src.read(gid).rgb, 0.0, 1.0) * 255.0;
+        c += dither * float3(tpdf(gid, 0.0), tpdf(gid, 17.0), tpdf(gid, 31.0));
+        dst.write(float4(c / 255.0, 1.0), gid);
     }
     """
 }

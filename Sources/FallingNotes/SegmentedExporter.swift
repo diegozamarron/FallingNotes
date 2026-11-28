@@ -604,7 +604,7 @@ private final class SegmentURLs: @unchecked Sendable {
 /// Encoded segments kept on disk (in ~/Library/Caches) so exporting again with unchanged visuals is nearly instant.
 enum SegmentCache {
     /// Bump when the drawing code changes in a way that alters frames, so old segments are not reused.
-    static let renderRevision = 5
+    static let renderRevision = 6
     static let maxBytes: Int64 = 2 * 1024 * 1024 * 1024
 
     static var directory: URL {
@@ -630,7 +630,7 @@ enum SegmentCache {
         put(start); put(count)
         put(style.fallSeconds); put(style.background); put(style.fullKeyboard ? 1 : 0); put(style.glow ? 1 : 0)
         put(Double(style.faintOpacity)); put(style.mode.rawValue); put(style.keyFade)
-        put(MetalRenderer.shared != nil ? "gpu" : "cpu")   // the two renderers differ by a fraction of a colour level
+        put(MetalRenderer.shared != nil ? "gpu\(MetalRenderer.ditherAmount)" : "cpu")   // the two renderers differ by a fraction of a colour level
         put(style.legendCorner.rawValue)
         for e in style.legend { put(e.title); put(e.color); put(e.faint ? 1 : 0) }
         let layout = KeyLayout(song: song, fullKeyboard: style.fullKeyboard, width: CGFloat(w))
