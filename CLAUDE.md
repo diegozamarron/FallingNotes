@@ -13,6 +13,12 @@ since the version in `VERSION` was released (compare with the latest `v*` git ta
 `VERSION`), bump it before finishing: patch (x.y.Z) for fixes, minor (x.Y.0) for new features. Do this together with the
 build, and say which version you set. Don't wait to be asked.
 
+## ASK BEFORE RELEASING
+
+Always ask the user to authorize a version release before publishing one: building the release DMG, tagging, and
+`gh release create`. Pushing to `main` is fine without asking (commit and push straight to `main`, no feature branches),
+but a release only happens after the user explicitly says to ship it.
+
 ## Working on the renderer and exporter
 
 - The look is defined once, in `buildScene` (Renderer.swift). Never draw in a backend; add an op or change the scene.
